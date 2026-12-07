@@ -197,7 +197,7 @@ describe('agent cycle', () => {
     expect(report.status).toBe('completed')
     const accountBatches = batches.filter((batch) => batch.stream === 'wh.accounts')
     expect(accountBatches.map((batch) => batch.records.length)).toEqual([10, 5])
-    expect(accountBatches[0].state).toEqual({ id: 'a09', cursor: '2024-01-10' })
+    expect(accountBatches[0].state).toEqual({ id: 'a09', idType: 'string', cursor: '2024-01-10', cursorType: 'string' })
     const sent = JSON.stringify(batches)
     // Not reviewed yet: fields that look personal never leave.
     expect(sent).not.toContain('@example.com')

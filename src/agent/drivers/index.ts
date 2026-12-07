@@ -17,5 +17,5 @@ export function createDriver(source: AgentSourceConfig): SourceDriver {
   return drivers[source.type](source)
 }
 
-export { positionType } from './driver'
+export { isUntypedPosition, positionType } from './driver'
 export type { DriverFactory, Position, PositionType, Row, SourceDriver } from './driver'

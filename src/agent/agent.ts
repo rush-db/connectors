@@ -6,7 +6,7 @@ import { applyFieldPolicy, profileFields, type FieldPolicy } from '../pii'
 import { streamSpecSchema } from '../spec'
 import { AgentApiError, type AgentClient, type AgentDescription, type RemoteStream } from './client'
 import { streamId, type AgentConfig, type AgentSourceConfig, type AgentStreamConfig } from './config'
-import { createDriver, positionType, type Position, type Row, type SourceDriver } from './drivers'
+import { createDriver, isUntypedPosition, positionType, type Position, type Row, type SourceDriver } from './drivers'
 
 import { AGENT_VERSION } from './version'
 
@@ -45,6 +45,12 @@ export function normalizeValue(value: unknown): unknown {
   }
   return value
 }
+
+/** A cursor value as a position keeps it: dates as ISO, big integers and BSON values (ObjectId, Long, Decimal128) as their string form. */
+const cursorValue = (value: unknown) =>
+  value instanceof Date ? value.toISOString()
+  : typeof value === 'bigint' || (value !== null && typeof value === 'object') ? String(value)
+  : value
 
 /** The record mapping of a configured stream, as a connector stream spec (same mapper as SaaS connectors). */
 export function streamSpecOf(source: AgentSourceConfig, stream: AgentStreamConfig) {
@@ -245,6 +251,10 @@ export class RushDBAgent {
     // Without a cursor every cycle re-reads the table (upserts are idempotent).
     if (!stream.cursor) {
       position = {}
+    } else if (source.type === 'mongodb' && isUntypedPosition(position)) {
+      // Its values lost their BSON types and would match nothing: read the stream again (upserts are idempotent).
+      this.log(`${id}: the saved position predates typed positions; reading the stream from the start once`)
+      position = {}
     }
     let sent = 0
     let written = 0
@@ -261,7 +271,7 @@ export class RushDBAgent {
       const next: Position = {
         id: normalizeValue(lastId),
         ...(idType ? { idType } : {}),
-        ...(stream.cursor ? { cursor: last[stream.cursor] instanceof Date ? (last[stream.cursor] as Date).toISOString() : last[stream.cursor] } : {}),
+        ...(stream.cursor ? { cursor: cursorValue(last[stream.cursor]) } : {}),
         ...(cursorType ? { cursorType } : {})
       }
       const { records, errors } = this.prepare(source, stream, rows, remote.policy, hashKey)

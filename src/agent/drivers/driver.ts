@@ -4,23 +4,45 @@ export type Row = Record<string, unknown>
 
 /**
  * Where a stream's last page ended: the cursor value and the id of its last
- * row. Positions are stored as JSON, so values JSON cannot keep (a MongoDB
- * ObjectId or UUID, a date) carry their type, and the driver restores it:
- * MongoDB compares values of one type only, so `{_id: {$gt: "<hex>"}}`
- * never matches an ObjectId.
+ * row. Positions are stored as JSON, so each value carries its type
+ * (`cursorType`, `idType`) and the driver restores what JSON loses: MongoDB
+ * compares values of one type only, so `{_id: {$gt: "<hex>"}}` never
+ * matches an ObjectId. A MongoDB position without types was written before
+ * they existed and is read from the start again.
  */
 export type Position = { cursor?: unknown; id?: unknown; cursorType?: PositionType; idType?: PositionType }
 
-export type PositionType = 'date' | 'objectId' | 'uuid'
+export type PositionType = 'string' | 'number' | 'boolean' | 'date' | 'objectId' | 'uuid' | 'long' | 'decimal128'
 
-/** The type a position must remember for this value, if JSON loses it. */
+/** The type a position records for a value (before it is made JSON). */
 export function positionType(value: unknown): PositionType | undefined {
   if (value instanceof Date) {
     return 'date'
   }
-  const ctor = value && typeof value === 'object' ? (value as object).constructor?.name : undefined
-  return ctor === 'ObjectId' ? 'objectId' : ctor === 'UUID' ? 'uuid' : undefined
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return typeof value as PositionType
+  }
+  if (typeof value === 'bigint') {
+    return 'long'
+  }
+  switch (value && typeof value === 'object' ? (value as object).constructor?.name : undefined) {
+    case 'ObjectId':
+      return 'objectId'
+    case 'UUID':
+      return 'uuid'
+    case 'Long':
+      return 'long'
+    case 'Decimal128':
+      return 'decimal128'
+    default:
+      return undefined
+  }
 }
+
+/** A position saved before positions recorded their types. */
+export const isUntypedPosition = (position: Position) =>
+  (position.id !== undefined && position.id !== null && !position.idType) ||
+  (position.cursor !== undefined && position.cursor !== null && !position.cursorType)
 
 export interface SourceDriver {
   /** Connects and returns a version string (for `check` and heartbeats). */

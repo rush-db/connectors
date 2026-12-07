@@ -1,4 +1,4 @@
-import { ObjectId, UUID } from 'mongodb'
+import { Decimal128, Long, ObjectId, UUID } from 'mongodb'
 import { describe, expect, it } from 'vitest'
 
 import { AgentClient, parseAgentConfig, RushDBAgent } from '../src/agent'
@@ -8,7 +8,7 @@ import { createMockFetch, noSleep } from '../src/testing'
 import type { Row } from '../src/agent'
 
 /** Comparable form of a BSON value, or undefined: MongoDB compares values of one type only. */
-function sortKey(value: unknown): [string, string | number] | undefined {
+function sortKey(value: unknown): [string, string | number | bigint] | undefined {
   if (value instanceof ObjectId) {
     return ['objectId', value.toHexString()]
   }
@@ -17,6 +17,13 @@ function sortKey(value: unknown): [string, string | number] | undefined {
   }
   if (value instanceof Date) {
     return ['date', value.getTime()]
+  }
+  // Numbers of every BSON type compare as one bracket.
+  if (value instanceof Long) {
+    return ['number', BigInt(value.toString())]
+  }
+  if (value instanceof Decimal128) {
+    return ['number', Number(value.toString())]
   }
   if (typeof value === 'string' || typeof value === 'number') {
     return [typeof value, value]
@@ -73,7 +80,7 @@ function fakeMongodb(documents: Row[]) {
       })
     })
   }
-  return { MongoClient, ObjectId, UUID }
+  return { MongoClient, ObjectId, UUID, Long, Decimal128 }
 }
 
 const CONFIG = `
@@ -91,8 +98,9 @@ sources:
         batchSize: 10
 `
 
-async function syncAll(documents: Row[], config = CONFIG) {
+async function syncAll(documents: Row[], config = CONFIG, state: Record<string, unknown> | null = null) {
   const batches: any[] = []
+  const logs: string[] = []
   const fetch = createMockFetch([
     {
       path: '/api/v1/agent',
@@ -102,7 +110,7 @@ async function syncAll(documents: Row[], config = CONFIG) {
           intervalMinutes: 15,
           syncRequested: false,
           hashKey: 'project-key',
-          streams: [{ stream: 'crm.clients', label: 'CLIENT', enabled: true, deleteMode: 'soft', policy: { mode: 'auto' }, state: null }]
+          streams: [{ stream: 'crm.clients', label: 'CLIENT', enabled: true, deleteMode: 'soft', policy: { mode: 'auto' }, state }]
         }
       }
     },
@@ -119,11 +127,11 @@ async function syncAll(documents: Row[], config = CONFIG) {
     client: new AgentClient(parsed.rushdb.url, parsed.rushdb.token, { fetch, sleep: noSleep }),
     config: parsed,
     driverFor: (source) => mongodbDriver(source, { load: async () => fakeMongodb(documents) }),
-    log: () => undefined
+    log: (message) => logs.push(message)
   })
   await agent.connect()
   const report = await agent.cycle()
-  return { report, batches }
+  return { report, batches, logs }
 }
 
 const hex = (index: number) => index.toString(16).padStart(24, '0')
@@ -157,5 +165,56 @@ describe('mongodb driver paging', () => {
     expect(batches.map((batch) => batch.records.length)).toEqual([10, 10, 5])
     expect(new Set(batches.flatMap((batch) => batch.records.map((record: any) => record.externalId))).size).toBe(25)
     expect(batches[0].state).toEqual({ id: hex(10), idType: 'objectId', cursor: '2024-01-03T00:00:00.000Z', cursorType: 'date' })
+  })
+
+  it('reads every page of a collection with Long ids beyond 2^53', async () => {
+    const first = 9007199254740993n
+    const documents = Array.from({ length: 25 }, (_, index) => ({ _id: Long.fromBigInt(first + BigInt(index)) }))
+    const { batches } = await syncAll(documents)
+    expect(batches.map((batch) => batch.records.length)).toEqual([10, 10, 5])
+    expect(batches[0].state).toEqual({ id: String(first + 9n), idType: 'long' })
+  })
+
+  it('reads every page of a collection with Decimal128 ids', async () => {
+    const documents = Array.from({ length: 25 }, (_, index) => ({ _id: Decimal128.fromString(`${index + 1}.5`) }))
+    const { batches } = await syncAll(documents)
+    expect(batches.map((batch) => batch.records.length)).toEqual([10, 10, 5])
+    expect(batches[0].state).toEqual({ id: '10.5', idType: 'decimal128' })
+  })
+
+  describe('a checkpoint saved before positions had types', () => {
+    const documents = Array.from({ length: 25 }, (_, index) => ({
+      _id: ObjectId.createFromHexString(hex(index + 1)),
+      updated_at: new Date(Date.UTC(2024, 0, 1 + Math.floor(index / 4))),
+      version: Math.floor(index / 4)
+    }))
+    const withCursor = (cursor: string) => CONFIG.replace('batchSize: 10', `batchSize: 10\n        cursor: ${cursor}`)
+
+    it('reads a date-cursor stream from the start again, once, with a warning', async () => {
+      const { report, batches, logs } = await syncAll(documents, withCursor('updated_at'), { id: hex(10), cursor: '2024-01-03T00:00:00.000Z' })
+      expect(report.streams['crm.clients']).toMatchObject({ sent: 25, written: 25 })
+      expect(logs).toEqual(['crm.clients: the saved position predates typed positions; reading the stream from the start once'])
+      // The new checkpoint has types, so the next cycle resumes from it.
+      expect(batches[0].state).toEqual({ id: hex(10), idType: 'objectId', cursor: '2024-01-03T00:00:00.000Z', cursorType: 'date' })
+      const next = await syncAll(documents, withCursor('updated_at'), batches[0].state)
+      expect(next.logs).toEqual([])
+      expect(next.batches.flatMap((batch) => batch.records.map((record: any) => record.externalId))).toEqual(
+        documents.slice(10).map((doc) => doc._id.toHexString())
+      )
+    })
+
+    it('reads a numeric-cursor stream from the start again, so tied rows are not skipped', async () => {
+      const { batches, logs } = await syncAll(documents, withCursor('version'), { id: hex(10), cursor: 2 })
+      expect(logs).toHaveLength(1)
+      expect(batches.flatMap((batch) => batch.records).length).toBe(25)
+    })
+
+    it('re-sends the same external ids, so the re-read updates records and creates none', async () => {
+      const fresh = await syncAll(documents, withCursor('updated_at'))
+      const reread = await syncAll(documents, withCursor('updated_at'), { id: hex(10), cursor: '2024-01-03T00:00:00.000Z' })
+      const ids = (run: { batches: any[] }) => run.batches.flatMap((batch) => batch.records.map((record: any) => record.externalId))
+      expect(ids(reread)).toEqual(ids(fresh))
+      expect(new Set(ids(reread)).size).toBe(25)
+    })
   })
 })

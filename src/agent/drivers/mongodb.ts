@@ -13,6 +13,8 @@ export function mongodbDriver(source: AgentSourceConfig, options: { load?: () =>
     : type === 'objectId' ? new mongodb.ObjectId(String(value))
     : type === 'uuid' ? new mongodb.UUID(String(value))
     : type === 'date' ? new Date(String(value))
+    : type === 'long' ? mongodb.Long.fromString(String(value))
+    : type === 'decimal128' ? mongodb.Decimal128.fromString(String(value))
     : value
   const projection = (stream: AgentStreamConfig) => {
     const columns = selectedColumns(stream)
