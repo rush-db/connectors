@@ -1,0 +1,87 @@
+import { randomUUID } from 'node:crypto'
+
+import { afterAll, describe, expect, it } from 'vitest'
+
+import { EngineClient, parseAgentConfig, RushDBAgent } from '../src/agent'
+
+import type { AgentStreamConfig, Position, Row, SourceDriver } from '../src/agent'
+
+/*
+ * Opt-in: runs against a real multitenant engine, in a throwaway tenant it
+ * purges afterwards.
+ *
+ *   docker run -d --rm -p 127.0.0.1:3000:3000 -e RUSHDB_TOKEN=local-token rushdb/rushdb:3.0.17 --multitenant
+ *   RUSHDB_ENGINE_URL=http://127.0.0.1:3000 RUSHDB_ENGINE_TOKEN=local-token pnpm vitest run test/engine.integration.test.ts
+ */
+const url = process.env.RUSHDB_ENGINE_URL
+const token = process.env.RUSHDB_ENGINE_TOKEN ?? 'local-token'
+const tenant = `connectors-itest-${randomUUID()}`
+
+const clients: Row[] = Array.from({ length: 30 }, (_, index) => ({
+  _id: `c${String(index).padStart(3, '0')}`,
+  name: `Client ${index}`,
+  riskProfile: index % 3 ? 'low' : 'high',
+  contact: { city: index % 2 ? 'Springfield' : 'Shelbyville', email: `client${index}@example.test` },
+  holdings: [{ symbol: 'AAA', qty: index }, { symbol: 'BBB', qty: 1 }]
+}))
+const accounts: Row[] = clients.map((client, index) => ({ _id: `a${String(index).padStart(3, '0')}`, clientId: client._id, balance: index * 10 }))
+
+const memoryDriver = (tables: Record<string, Row[]>): SourceDriver => ({
+  connect: async () => 'memory',
+  close: async () => undefined,
+  sample: async (stream: AgentStreamConfig, limit: number) => tables[stream.collection!].slice(0, limit),
+  page: async (stream: AgentStreamConfig, after: Position, limit: number) =>
+    tables[stream.collection!].filter((row) => after.id === undefined || String(row._id) > String(after.id)).slice(0, limit)
+})
+
+describe.skipIf(!url)('engine target against a running engine', () => {
+  const engine = new EngineClient(url ?? 'http://localhost', token, tenant)
+  const config = parseAgentConfig(
+    `
+rushdb: { target: engine, url: ${url}, tenant: ${tenant}, token: ${token}, allowInsecure: true }
+sources:
+  - name: wealth
+    type: mongodb
+    url: mongodb://unused
+    streams:
+      - { name: clients, label: CLIENT, collection: clients, batchSize: 7 }
+      - name: accounts
+        label: ACCOUNT
+        collection: accounts
+        relations: [{ type: HOLDS, target: wealth.clients, field: clientId, direction: in }]
+`,
+    {}
+  )
+  const agent = new RushDBAgent({ engine, config, driverFor: () => memoryDriver({ clients, accounts }), log: () => undefined })
+  const total = async (label: string) =>
+    (await engine.execute<{ total: number }>({ kind: 'query', query: { kind: 'records', query: { labels: [label], limit: 1 } } })).total
+
+  afterAll(async () => {
+    await engine.execute({ kind: 'purgeTenant' }).catch(() => undefined)
+  })
+
+  it('snapshots twice into the same records and relationships', async () => {
+    await agent.connect()
+    const counts = async () => Object.fromEntries(await Promise.all(['CLIENT', 'CONTACT', 'HOLDINGS', 'ACCOUNT'].map(async (label) => [label, await total(label)])))
+    await agent.cycle()
+    const first = await counts()
+    expect(first).toEqual({ CLIENT: 30, CONTACT: 30, HOLDINGS: 60, ACCOUNT: 30 })
+    await agent.cycle()
+    expect(await counts()).toEqual(first)
+    // Every HOLDS edge already exists on the second run.
+    const link = await engine.link({
+      relationType: 'HOLDS',
+      source: { label: 'ACCOUNT', property: 'client_id' },
+      target: { label: 'CLIENT', property: 'external_id' },
+      direction: 'in'
+    })
+    expect(link.affected).toBe(0)
+    // The doctrine applied: the email looks personal and has no rule.
+    const contact = await engine.execute<{ records: Array<Record<string, unknown>> }>({
+      kind: 'query',
+      query: { kind: 'records', query: { labels: ['CONTACT'], limit: 100 } }
+    })
+    expect(JSON.stringify(contact.records)).not.toContain('example.test')
+    await agent.close()
+  })
+})

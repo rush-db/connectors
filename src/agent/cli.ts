@@ -2,7 +2,8 @@ import { mapRecord } from '../runtime/mapper'
 import { applyFieldPolicy, AUTO_POLICY, profileFields } from '../pii'
 import { RushDBAgent, AGENT_VERSION, normalizeValue, streamSpecOf } from './agent'
 import { AgentClient } from './client'
-import { loadAgentConfig, resolveConfigPath, SAMPLE_CONFIG, streamId } from './config'
+import { EngineClient } from './engine-client'
+import { loadAgentConfig, resolveConfigPath, SAMPLE_CONFIG, streamId, type AgentConfig } from './config'
 
 const HELP = `rushdb-sync ${AGENT_VERSION}: syncs databases on your network into RushDB, outbound only.
 
@@ -15,6 +16,10 @@ Commands:
   fields     profile fields locally and report names, types and PII findings to RushDB (no values)
   once       run one sync cycle and exit
   run        keep syncing (the interval is set in RushDB; "Sync now" is picked up within pollSeconds)
+
+With rushdb.target: engine, rushdb-sync writes to a standalone RushDB engine:
+each stream's fields: is its doctrine, every cycle reads in full, run repeats
+every rushdb.intervalMinutes, and fields is not used.
 `
 
 export async function main(argv = process.argv.slice(2)): Promise<number> {
@@ -28,11 +33,15 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     return 0
   }
   const config = loadAgentConfig(resolveConfigPath(argv))
-  const client = new AgentClient(config.rushdb.url, config.rushdb.token)
+  const target = config.rushdb
   const controller = new AbortController()
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.once(signal, () => controller.abort())
   }
+  if (target.target === 'engine') {
+    return engineCommand(command, config, new EngineClient(target.url, target.token, target.tenant), controller.signal)
+  }
+  const client = new AgentClient(target.url, target.token)
   const agent = new RushDBAgent({ client, config, signal: controller.signal })
 
   switch (command) {
@@ -81,6 +90,50 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       await agent.connect()
       await agent.register()
       const report = await agent.cycle('manual', argv.includes('--full'))
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
+      await agent.close()
+      return report.status === 'failed' ? 1 : 0
+    }
+    case 'run':
+      await agent.runForever()
+      return 0
+    default:
+      process.stderr.write(HELP)
+      return 1
+  }
+}
+
+/** The commands against a standalone engine: no connection settings in RushDB, the doctrine is the config's. */
+async function engineCommand(command: string, config: AgentConfig, engine: EngineClient, signal: AbortSignal): Promise<number> {
+  const agent = new RushDBAgent({ engine, config, signal })
+  switch (command) {
+    case 'check': {
+      for (const version of await agent.connect()) {
+        process.stdout.write(`source ok  ${version}\n`)
+      }
+      const { build } = await engine.buildInfo()
+      process.stdout.write(`rushdb ok  engine ${build.version}${config.rushdb.target === 'engine' && config.rushdb.tenant ? `, tenant "${config.rushdb.tenant}"` : ''}\n`)
+      await agent.close()
+      return 0
+    }
+    case 'dry-run': {
+      await agent.connect()
+      for (const source of config.sources) {
+        for (const stream of source.streams) {
+          const rows = await agent['drivers'].get(source.name)!.sample(stream, 3)
+          const { documents } = agent.engineDocuments(source, stream, rows)
+          process.stdout.write(`\n## ${streamId(source, stream)} → ${stream.label} (engine, fields: ${stream.fields ? 'from the config' : 'auto'})\n${JSON.stringify(documents, null, 2)}\n`)
+        }
+      }
+      await agent.close()
+      return 0
+    }
+    case 'fields':
+      process.stderr.write('fields reports to RushDB for review; with the engine target set the doctrine in each stream\'s fields: and check it with dry-run\n')
+      return 1
+    case 'once': {
+      await agent.connect()
+      const report = await agent.cycle('manual')
       process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
       await agent.close()
       return report.status === 'failed' ? 1 : 0

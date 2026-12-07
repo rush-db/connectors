@@ -40,6 +40,11 @@ export const agentStreamSchema = z
     relations: z.array(relationSchema).optional(),
     /** A row is a deletion when this column has this value (soft-delete flags). */
     deleted: z.object({ column: z.string(), value: z.unknown().default(true) }).optional(),
+    /**
+     * Engine target only: the field doctrine, by source path (`kyc.ssn`, `contact.email`).
+     * Unlisted fields pass unless their name looks like personal data.
+     */
+    fields: z.record(z.enum(['keep', 'hash', 'drop'])).optional(),
     batchSize: z.number().int().min(1).max(5000).default(1000)
   })
   .refine((stream) => [stream.table, stream.query, stream.collection].filter(Boolean).length === 1, {
@@ -58,15 +63,42 @@ export const agentSourceSchema = z.object({
 })
 export type AgentSourceConfig = z.output<typeof agentSourceSchema>
 
+const platformTargetSchema = z.object({
+  target: z.literal('platform'),
+  /** The RushDB API: RushDB Cloud or your own server. */
+  url: z.string().url(),
+  /** The connection's agent token (`rag_…`), shown once in RushDB. */
+  token: z.string().min(20),
+  /** Allow http:// (a self-hosted RushDB on the same private network). */
+  allowInsecure: z.boolean().default(false)
+})
+
+/**
+ * A standalone RushDB engine, written to over Protocol v1 with no platform
+ * in between: the field doctrine comes from each stream's `fields`, and
+ * every cycle reads its streams in full (there is nowhere to keep checkpoints).
+ */
+const engineTargetSchema = z.object({
+  target: z.literal('engine'),
+  /** The engine's HTTP address (`POST /protocol/v1/execute`). */
+  url: z.string().url(),
+  /** The tenant scope on a multitenant engine; omit for a single-tenant one. */
+  tenant: z.string().min(1).max(1024).optional(),
+  /** A capability token with `write` on the tenant (or the engine's bootstrap token). */
+  token: z.string().min(1),
+  /** Key for `hash` fields: the same key and value always give the same hash. Without one, `hash` fields are dropped. */
+  hashKey: z.string().min(16).optional(),
+  /** Minutes between cycles of `run`. */
+  intervalMinutes: z.number().int().min(1).max(10_080).default(60),
+  allowInsecure: z.boolean().default(false)
+})
+
 export const agentConfigSchema = z.object({
-  rushdb: z.object({
-    /** The RushDB API: RushDB Cloud or your own server. */
-    url: z.string().url(),
-    /** The connection's agent token (`rag_…`), shown once in RushDB. */
-    token: z.string().min(20),
-    /** Allow http:// (a self-hosted RushDB on the same private network). */
-    allowInsecure: z.boolean().default(false)
-  }),
+  rushdb: z.preprocess(
+    // Without a target: RushDB (the platform), as before the engine target existed.
+    (value) => (value && typeof value === 'object' && !('target' in value) ? { ...value, target: 'platform' } : value),
+    z.discriminatedUnion('target', [platformTargetSchema, engineTargetSchema])
+  ),
   sources: z.array(agentSourceSchema).min(1),
   /** Seconds between checks for "Sync now" between cycles. */
   pollSeconds: z.number().int().min(5).max(3600).default(30),
@@ -74,6 +106,7 @@ export const agentConfigSchema = z.object({
   auditLog: z.string().optional()
 })
 export type AgentConfig = z.output<typeof agentConfigSchema>
+export type EngineTargetConfig = z.output<typeof engineTargetSchema>
 
 /** `${VAR}` and `${VAR:-default}` from the environment; a missing variable without a default is an error. */
 export function interpolateEnv(text: string, env: NodeJS.ProcessEnv = process.env): string {
@@ -102,6 +135,12 @@ export function parseAgentConfig(text: string, env: NodeJS.ProcessEnv = process.
       names.add(id)
       if (source.type === 'mongodb' ? !stream.collection : stream.collection) {
         throw new Error(`${id}: MongoDB streams use collection; SQL streams use table or query`)
+      }
+      if (config.rushdb.target === 'engine' && stream.deleted) {
+        throw new Error(`${id}: deleted is not supported with the engine target`)
+      }
+      if (config.rushdb.target === 'platform' && stream.fields) {
+        throw new Error(`${id}: fields is for the engine target; with RushDB the field doctrine is reviewed there`)
       }
     }
   }

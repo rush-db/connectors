@@ -1,50 +1,21 @@
 import { appendFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 
-import { mapRecord } from '../runtime/mapper'
+import { mapRecord, propertyName } from '../runtime/mapper'
 import { applyFieldPolicy, profileFields, type FieldPolicy } from '../pii'
 import { streamSpecSchema } from '../spec'
 import { AgentApiError, type AgentClient, type AgentDescription, type RemoteStream } from './client'
 import { streamId, type AgentConfig, type AgentSourceConfig, type AgentStreamConfig } from './config'
 import { createDriver, isUntypedPosition, positionType, type Position, type Row, type SourceDriver } from './drivers'
+import { engineDocument, idColumnOf } from './engine-document'
+import { EngineApiError, type EngineClient } from './engine-client'
+import { normalizeValue } from './normalize'
 
 import { AGENT_VERSION } from './version'
 
 import type { MappedRecord } from '../types'
 
-export { AGENT_VERSION }
-
-/** Database values as JSON the graph can type: dates as ISO, big numbers safely, ids as strings. */
-export function normalizeValue(value: unknown): unknown {
-  if (value === null || value === undefined) {
-    return null
-  }
-  if (value instanceof Date) {
-    return Number.isNaN(value.getTime()) ? null : value.toISOString()
-  }
-  if (typeof value === 'bigint') {
-    return Number.isSafeInteger(Number(value)) ? Number(value) : value.toString()
-  }
-  if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
-    return Buffer.from(value).toString('base64')
-  }
-  if (typeof value === 'object') {
-    // MongoDB ObjectId, Decimal128 and similar wrappers.
-    const ctor = (value as object).constructor?.name
-    if (ctor === 'ObjectId' || ctor === 'Decimal128' || ctor === 'Long' || ctor === 'UUID') {
-      return String(value)
-    }
-    if (Array.isArray(value)) {
-      return value.map(normalizeValue)
-    }
-    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, normalizeValue(item)]))
-  }
-  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(value)) {
-    // ClickHouse and MySQL datetimes without a zone are UTC.
-    return `${value.replace(' ', 'T')}Z`
-  }
-  return value
-}
+export { AGENT_VERSION, normalizeValue }
 
 /** A cursor value as a position keeps it: dates as ISO, big integers and BSON values (ObjectId, Long, Decimal128) as their string form. */
 const cursorValue = (value: unknown) =>
@@ -59,6 +30,51 @@ function unsupportedPositionValue(stream: string, role: 'id' | 'cursor', field: 
       `${stream}: the ${role} ${field} holds a ${kind === 'Object' ? 'document' : kind} value, which rushdb-sync cannot page by. ` +
         'Use an id or cursor of type ObjectId, UUID, string, number, Long, Decimal128, date, Timestamp or a document.'
     )
+  }
+}
+
+/** Ingest requests the engine loads well: at most 500 documents and about 4 MiB each (one larger document goes alone). */
+export function* ingestChunks<T>(documents: T[], maxDocuments = 500, maxBytes = 4 * 1024 * 1024): Generator<T[]> {
+  let chunk: T[] = []
+  let bytes = 0
+  for (const document of documents) {
+    const size = Buffer.byteLength(JSON.stringify(document))
+    if (chunk.length && (chunk.length >= maxDocuments || bytes + size > maxBytes)) {
+      yield chunk
+      chunk = []
+      bytes = 0
+    }
+    chunk.push(document)
+    bytes += size
+  }
+  if (chunk.length) {
+    yield chunk
+  }
+}
+
+/** The position after a page: its last row's cursor and id, with their types; refuses a MongoDB value it cannot type. */
+function positionAfter(source: AgentSourceConfig, stream: AgentStreamConfig, driver: SourceDriver, last: Row): Position {
+  const idColumn = idColumnOf(source, stream)
+  const lastId = last[idColumn]
+  // A value JSON keeps the type of, or one the driver encodes itself (MongoDB Timestamp, document ids).
+  const typed = (value: unknown, stored: unknown) => {
+    const type = positionType(value)
+    return type || value === null || value === undefined ? { value: stored, type } : (driver.encodePosition?.(value) ?? { value: stored, type })
+  }
+  const idPart = typed(lastId, normalizeValue(lastId))
+  const cursorPart = stream.cursor ? typed(last[stream.cursor], cursorValue(last[stream.cursor])) : undefined
+  if (source.type === 'mongodb') {
+    // A value a position cannot type would match nothing: refuse it before anything is sent.
+    unsupportedPositionValue(streamId(source, stream), 'id', idColumn, lastId, idPart.type)
+    if (stream.cursor) {
+      unsupportedPositionValue(streamId(source, stream), 'cursor', stream.cursor, last[stream.cursor], cursorPart?.type)
+    }
+  }
+  return {
+    id: idPart.value,
+    ...(idPart.type ? { idType: idPart.type } : {}),
+    ...(cursorPart ? { cursor: cursorPart.value } : {}),
+    ...(cursorPart?.type ? { cursorType: cursorPart.type } : {})
   }
 }
 
@@ -87,7 +103,10 @@ export type CycleReport = {
 }
 
 type Options = {
-  client: AgentClient
+  /** RushDB (the platform target). */
+  client?: AgentClient
+  /** A standalone engine (the engine target). */
+  engine?: EngineClient
   config: AgentConfig
   driverFor?: (source: AgentSourceConfig) => SourceDriver
   log?: (message: string) => void
@@ -110,6 +129,13 @@ export class RushDBAgent {
 
   private get config() {
     return this.options.config
+  }
+
+  private get client(): AgentClient {
+    if (!this.options.client) {
+      throw new Error('This needs RushDB (the platform target); the engine target has no connection settings to read or report to')
+    }
+    return this.options.client
   }
 
   private audit(entry: Record<string, unknown>) {
@@ -142,8 +168,8 @@ export class RushDBAgent {
 
   /** Tell RushDB which streams exist (labels and field relations), and who is reporting. */
   async register(): Promise<AgentDescription> {
-    await this.options.client.heartbeat({ version: AGENT_VERSION, hostname: hostname(), sources: this.sourcesSummary() })
-    return this.options.client.registerStreams(
+    await this.client.heartbeat({ version: AGENT_VERSION, hostname: hostname(), sources: this.sourcesSummary() })
+    return this.client.registerStreams(
       this.config.sources.flatMap((source) =>
         source.streams.map((stream) => ({
           stream: streamId(source, stream),
@@ -169,7 +195,7 @@ export class RushDBAgent {
         })
       }
     }
-    await this.options.client.reportFields(streams)
+    await this.client.reportFields(streams)
     return streams.length
   }
 
@@ -198,12 +224,15 @@ export class RushDBAgent {
 
   /** One sync cycle over every enabled stream, checkpointed by RushDB after each acknowledged batch. */
   async cycle(trigger: 'schedule' | 'manual' = 'schedule', full = false): Promise<CycleReport> {
-    const description = await this.options.client.describe()
+    if (this.options.engine) {
+      return this.engineCycle()
+    }
+    const description = await this.client.describe()
     if (description.connection.paused) {
       return { streams: {}, status: 'paused' }
     }
     const remote = new Map(description.streams.map((stream) => [stream.stream, stream]))
-    const { runId, full: runFull } = await this.options.client.startRun({ trigger, full })
+    const { runId, full: runFull } = await this.client.startRun({ trigger, full })
     const report: CycleReport = { runId, streams: {}, status: 'completed' }
     const failedStreams: Array<{ stream: string; error: string }> = []
     this.audit({ event: 'run.started', runId, trigger })
@@ -236,12 +265,12 @@ export class RushDBAgent {
       report.status = 'failed'
       const message = (error as Error).message
       if (!(error instanceof AgentApiError && error.status === 410)) {
-        await this.options.client.finish(runId, { status: 'failed', error: message }).catch(() => undefined)
+        await this.client.finish(runId, { status: 'failed', error: message }).catch(() => undefined)
       }
       this.audit({ event: 'run.failed', runId, error: message })
       throw error
     }
-    const result = await this.options.client.finish(runId, { status: 'completed', ...(failedStreams.length ? { failedStreams } : {}) })
+    const result = await this.client.finish(runId, { status: 'completed', ...(failedStreams.length ? { failedStreams } : {}) })
     report.status = result.status === 'failed' ? 'failed' : 'completed'
     this.audit({ event: 'run.finished', runId, status: result.status, streams: report.streams })
     return report
@@ -274,33 +303,12 @@ export class RushDBAgent {
       if (rows.length === 0) {
         break
       }
-      const last = rows[rows.length - 1]
-      const lastId = last[source.type === 'mongodb' && stream.id === 'id' ? '_id' : stream.id]
-      // A value JSON keeps the type of, or one the driver encodes itself (MongoDB Timestamp, document ids).
-      const typed = (value: unknown, stored: unknown) => {
-        const type = positionType(value)
-        return type || value === null || value === undefined ? { value: stored, type } : (driver.encodePosition?.(value) ?? { value: stored, type })
-      }
-      const idPart = typed(lastId, normalizeValue(lastId))
-      const cursorPart = stream.cursor ? typed(last[stream.cursor], cursorValue(last[stream.cursor])) : undefined
-      if (source.type === 'mongodb') {
-        // A value a position cannot type would match nothing: refuse it before anything is sent.
-        unsupportedPositionValue(id, 'id', stream.id === 'id' ? '_id' : stream.id, lastId, idPart.type)
-        if (stream.cursor) {
-          unsupportedPositionValue(id, 'cursor', stream.cursor, last[stream.cursor], cursorPart?.type)
-        }
-      }
-      const next: Position = {
-        id: idPart.value,
-        ...(idPart.type ? { idType: idPart.type } : {}),
-        ...(cursorPart ? { cursor: cursorPart.value } : {}),
-        ...(cursorPart?.type ? { cursorType: cursorPart.type } : {})
-      }
+      const next = positionAfter(source, stream, driver, rows[rows.length - 1])
       const { records, errors } = this.prepare(source, stream, rows, remote.policy, hashKey)
       const done = rows.length < stream.batchSize
       // A stream without a cursor starts over next cycle; with one, it continues from here.
       const state = stream.cursor ? next : done ? null : next
-      const result = await this.options.client.batch(runId, { stream: id, records, state: state as Record<string, unknown> | null, errors })
+      const result = await this.client.batch(runId, { stream: id, records, state: state as Record<string, unknown> | null, errors })
       sent += records.length
       written += result.written
       this.audit({ event: 'batch', runId, stream: id, records: records.length, written: result.written })
@@ -312,16 +320,125 @@ export class RushDBAgent {
     return { sent, written }
   }
 
+  /** The engine documents of rows, after the stream's local field doctrine; rows without an id become errors. */
+  engineDocuments(source: AgentSourceConfig, stream: AgentStreamConfig, rows: Row[]) {
+    const hashKey = this.config.rushdb.target === 'engine' ? this.config.rushdb.hashKey : undefined
+    const documents: Array<Record<string, unknown>> = []
+    const errors: Array<{ message: string }> = []
+    for (const row of rows) {
+      const document = engineDocument(source, stream, row, hashKey)
+      if (document) {
+        documents.push(document)
+      } else {
+        errors.push({ message: `A row without ${stream.id}` })
+      }
+    }
+    return { documents, errors }
+  }
+
+  /**
+   * One cycle against a standalone engine: every stream is read in full and
+   * merged by `external_id` (re-runs update, never duplicate), then each
+   * relation is linked by joining the reference field to the target's
+   * `external_id`. A failed request stops the run with the engine's error.
+   */
+  private async engineCycle(): Promise<CycleReport> {
+    const engine = this.options.engine!
+    const report: CycleReport = { streams: {}, status: 'completed' }
+    this.audit({ event: 'run.started', target: 'engine' })
+    try {
+      for (const source of this.config.sources) {
+        const driver = this.drivers.get(source.name)!
+        for (const stream of source.streams) {
+          report.streams[streamId(source, stream)] = await this.ingestStream(engine, source, stream, driver)
+        }
+      }
+      const labels = new Map(this.config.sources.flatMap((source) => source.streams.map((stream) => [streamId(source, stream), stream.label])))
+      for (const source of this.config.sources) {
+        for (const stream of source.streams) {
+          for (const relation of stream.relations ?? []) {
+            this.options.signal?.throwIfAborted()
+            const result = await engine.link({
+              relationType: relation.type,
+              source: { label: stream.label, property: propertyName(relation.field) },
+              target: { label: labels.get(relation.target)!, property: 'external_id' },
+              direction: relation.direction ?? 'out'
+            })
+            this.audit({ event: 'link', stream: streamId(source, stream), type: relation.type, created: result.affected })
+          }
+        }
+      }
+    } catch (error) {
+      report.status = 'failed'
+      this.audit({ event: 'run.failed', target: 'engine', error: (error as Error).message })
+      throw error
+    }
+    this.audit({ event: 'run.finished', target: 'engine', status: report.status, streams: report.streams })
+    return report
+  }
+
+  private async ingestStream(engine: EngineClient, source: AgentSourceConfig, stream: AgentStreamConfig, driver: SourceDriver) {
+    const id = streamId(source, stream)
+    let position: Position = {}
+    let sent = 0
+    let written = 0
+    for (;;) {
+      this.options.signal?.throwIfAborted()
+      const rows = await driver.page(stream, position, stream.batchSize)
+      if (rows.length === 0) {
+        break
+      }
+      // Before anything is sent: refuses an id or cursor the next page could not start from.
+      const next = positionAfter(source, stream, driver, rows[rows.length - 1])
+      const { documents, errors } = this.engineDocuments(source, stream, rows)
+      for (const error of errors) {
+        this.log(`${id}: ${error.message}`)
+      }
+      for (const chunk of ingestChunks(documents)) {
+        // `rewrite`: a matched record holds exactly what the source holds now, so a field the doctrine drops later is removed too.
+        const result = await engine.ingest(stream.label, chunk, { mergeBy: ['external_id'], mergeStrategy: 'rewrite' })
+        sent += chunk.length
+        written += chunk.length
+        this.audit({ event: 'batch', target: 'engine', stream: id, records: chunk.length, ingested: result.count })
+      }
+      position = next
+      if (rows.length < stream.batchSize) {
+        break
+      }
+    }
+    return { sent, written }
+  }
+
   /** Run forever: a cycle every interval set in RushDB, sooner when someone presses Sync now. */
   async runForever(): Promise<void> {
     await this.connect()
+    if (this.options.engine && this.config.rushdb.target === 'engine') {
+      const interval = this.config.rushdb.intervalMinutes * 60_000
+      while (!this.options.signal?.aborted) {
+        try {
+          const report = await this.cycle()
+          this.log(`Run ${report.status}: ${Object.entries(report.streams).map(([id, part]) => `${id} ${part.written}`).join(', ')}`)
+        } catch (error) {
+          this.log(`Cycle failed: ${(error as Error).message}`)
+          if (error instanceof EngineApiError && error.status === 401) {
+            throw error
+          }
+        }
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, interval)
+          this.options.signal?.addEventListener('abort', () => (clearTimeout(timer), resolve(undefined)), { once: true })
+        })
+      }
+      await this.close()
+      return
+    }
     let description = await this.register()
     await this.reportFields().catch((error) => this.log(`Field report failed: ${(error as Error).message}`))
     let lastCycle = 0
     let lastError: string | null = null
     while (!this.options.signal?.aborted) {
       try {
-        description = await this.options.client.heartbeat({
+        description = await this.client.heartbeat({
           version: AGENT_VERSION,
           hostname: hostname(),
           sources: this.sourcesSummary(),

@@ -78,6 +78,66 @@ Each page is a keyset query: rows after the last `(cursor, id)` seen, ordered by
 - Index the cursor and id columns (`(updated_at, id)`) on large tables.
 - Hard deletes are not visible to a polling reader: use a soft-delete column, or re-read without a cursor.
 
+## Engine target: a standalone RushDB engine
+
+By default rushdb-sync reports to RushDB, which holds each connection's settings, field review and checkpoints. With `target: engine` it writes straight to a RushDB engine over Protocol v1 instead, with nothing in between: useful when you run the engine on its own (`rushdb/rushdb` image) on your network.
+
+```yaml
+rushdb:
+  target: engine
+  url: http://rushdb.internal:3000      # POST /protocol/v1/execute
+  tenant: crm-data                      # multitenant engines; omit for a single-tenant one
+  token: ${RUSHDB_ENGINE_TOKEN}         # a capability token with write on the tenant
+  hashKey: ${RUSHDB_SYNC_HASH_KEY}      # for fields: hash (at least 16 characters)
+  intervalMinutes: 60                   # between cycles of run
+  allowInsecure: true                   # only for http:// on your own network
+
+sources:
+  - name: wealth
+    type: mongodb
+    url: ${MONGO_URL}
+    streams:
+      - name: clients
+        label: CLIENT
+        collection: clients
+        fields:                         # the field doctrine, by source path
+          name: keep
+          contact.email: hash
+          kyc: drop                     # drops the whole kyc object
+      - name: accounts
+        label: ACCOUNT
+        collection: accounts
+        relations:
+          - { type: HOLDS, target: wealth.clients, field: clientId, direction: in }
+```
+
+What changes against the default target:
+
+| | Default target (RushDB) | Engine target |
+| --- | --- | --- |
+| Field doctrine | Reviewed in RushDB after `rushdb-sync fields` | Each stream's `fields:` in the config. A path without a rule passes unless its name looks like personal data (the same rules as unreviewed fields); `keep` lets a field through even when its name looks personal. Without `hashKey`, `hash` fields are dropped, never sent in the clear. |
+| Nested objects | Flattened into `parent_child` properties | Child records: a nested object, and each object of an array, becomes a record labelled with its key in UPPER_SNAKE_CASE (`contact` → `CONTACT`), linked from its parent with the engine's default relationship type. Arrays of plain values stay properties. |
+| Writes | Batches to the connection | `ingest` requests with `mergeBy: [external_id]` and `mergeStrategy: rewrite`: a record holds exactly what the source holds now, and a re-run updates instead of duplicating. At most 500 documents and about 4 MiB per request. |
+| Relations | Linked by RushDB | After every stream is written, one `linkRecords` per relation joins the reference field to the target's `external_id`. Existing edges are skipped. |
+| Checkpoints | Kept in RushDB | None: every cycle reads each stream in full. |
+| `deleted:` | Soft deletes become deletions | Not supported; the config is refused. |
+| Commands | all | `check`, `dry-run`, `once`, `run`. `fields` isn't used: check the doctrine's effect with `dry-run`. |
+
+A failed request stops the run with the engine's error (`write_conflict` and other retryable errors are retried first).
+
+### Record ids
+
+Every record carries an `external_id`, so a reader can join back to the source:
+
+- a root record: the source id. ObjectId → 24-character lowercase hex, string → itself, int32 / int64 → decimal, UUID → canonical hyphenated form;
+- a child record: the root's id and the path to the child, each part percent-encoded, array positions written `#<index>`, joined with `/`. `contact` of `65f0…` is `65f0…/contact`, the second element of `addresses` is `65f0…/addresses/#1`. A key that holds a dot (`{"a.b": …}`) and the nesting it spells (`{a: {b: …}}`) get different ids.
+
+The golden vectors in `test/vectors/key-encoding.json` pin this encoding; tools that join to these records can test against the same file.
+
+Array children are identified by their position: when the order of an array changes, the children are rewritten in place (the record at `#0` takes the new first element). When an array shrinks, the children past its new end stay in the engine; removing them is not part of this target yet.
+
+On large labels, declare an ordered index on `external_id` (the engine's `index.create`): the merge looks records up by it.
+
 ## Read-only users
 
 PostgreSQL:
