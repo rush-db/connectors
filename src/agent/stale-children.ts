@@ -73,6 +73,21 @@ export function childLabelsOf(documents: Array<Record<string, unknown>>, into = 
   return into
 }
 
+/** Every child of an engine document as `<label>\u0000<external_id>`, at any depth: a child is kept by label and id. */
+export function childKeysOf(document: Record<string, unknown>, into = new Set<string>()): Set<string> {
+  for (const [key, value] of Object.entries(document)) {
+    for (const child of Array.isArray(value) ? value : [value]) {
+      if (isPlainObject(child)) {
+        if (typeof child.external_id === 'string') {
+          into.add(`${key}\u0000${child.external_id}`)
+        }
+        childKeysOf(child, into)
+      }
+    }
+  }
+  return into
+}
+
 /** The number of records an ingest of these documents writes: each root and each child. */
 export function recordCountOf(documents: Array<Record<string, unknown>>): number {
   return documents.reduce((count, document) => count + 1 + childIdsOf(document).size, 0)
@@ -94,7 +109,7 @@ export async function removeStaleChildren(
   }
   const current = new Map<string, Set<string>>()
   for (const document of documents) {
-    current.set(childPrefix(label, String(document.external_id)), childIdsOf(document))
+    current.set(childPrefix(label, String(document.external_id)), childKeysOf(document))
   }
   const stale = new Map<string, string[]>()
   const prefixes = [...current.keys()]
@@ -111,7 +126,8 @@ export async function removeStaleChildren(
         // The root's prefix is its first two parts: neither holds a `/`.
         const prefix = `${id.split('/', 2).join('/')}/`
         const keep = current.get(prefix)
-        if (keep && labels.includes(record.label) && id.startsWith(prefix) && !keep.has(id)) {
+        // By label and id: a nested object renamed in fields keeps its ids under a new label, and the old-label record goes.
+        if (keep && labels.includes(record.label) && id.startsWith(prefix) && !keep.has(`${record.label}\u0000${id}`)) {
           stale.set(record.label, [...(stale.get(record.label) ?? []), id])
         }
       }

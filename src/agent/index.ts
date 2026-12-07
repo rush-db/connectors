@@ -2,7 +2,7 @@ export { RushDBAgent, AGENT_VERSION, normalizeValue, streamSpecOf, ingestChunks,
 export { EngineClient, EngineApiError, type IngestOptions, type LinkCommand, type LinkResult, type SearchQuery, type RecordsResult, type MutationResult, type SchemaResult, NESTED_RELATION } from './engine-client'
 export { engineDocument } from './engine-document'
 export { encodeKey, childKey, childPrefix, hashKey, KeyEncodingError, type KeyPathSegment } from './key-encoding'
-export { childIdsOf, childLabelsBelow, childLabelsOf, recordCountOf, removeStaleChildren } from './stale-children'
+export { childIdsOf, childKeysOf, childLabelsBelow, childLabelsOf, recordCountOf, removeStaleChildren } from './stale-children'
 export { AgentClient, AgentApiError, AGENT_TOKEN_HEADER, type AgentDescription, type RemoteStream } from './client'
 export { parseAgentConfig, loadAgentConfig, interpolateEnv, streamId, SAMPLE_CONFIG, type AgentConfig, type EngineTargetConfig, type AgentSourceConfig, type AgentStreamConfig } from './config'
 export { pageQuery, sampleQuery, quoteIdentifier } from './drivers/sql'

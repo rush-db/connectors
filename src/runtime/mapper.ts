@@ -19,6 +19,30 @@ export function propertyName(name: string): string {
   return /^\d/.test(safe) ? `f_${safe}` : safe
 }
 
+/**
+ * How a mapping names properties, by source path (`contact.accountID`):
+ * `renames` gives a path its own name, `onCollision` hears of two paths that
+ * become one property (the later value is kept, as before), and `onUnnamed`
+ * of a key with no ASCII letter or digit (it becomes `value`).
+ */
+export type NamingOptions = {
+  renames?: Record<string, string>
+  onCollision?: (name: string, first: string, second: string) => void
+  onUnnamed?: (path: string) => void
+}
+
+/** A key's name at its path: its rename, or its snake_case form. */
+function keyName(key: string, path: string, naming: NamingOptions | undefined) {
+  const renamed = naming?.renames?.[path]
+  if (renamed !== undefined) {
+    return renamed
+  }
+  if (!/[A-Za-z0-9]/.test(key)) {
+    naming?.onUnnamed?.(path)
+  }
+  return propertyName(key)
+}
+
 const isScalar = (value: unknown): value is ScalarValue =>
   value === null || ['string', 'number', 'boolean'].includes(typeof value)
 
@@ -28,30 +52,41 @@ function flattenInto(
   prefix: string,
   value: unknown,
   depth: number,
-  maxDepth: number
+  maxDepth: number,
+  path = prefix,
+  naming?: NamingOptions & { seen: Map<string, string> }
 ) {
   if (value === undefined) {
     return
   }
+  const set = (property: PropertyValue) => {
+    const first = naming?.seen.get(prefix)
+    if (first !== undefined && first !== path) {
+      naming?.onCollision?.(prefix, first, path)
+    }
+    naming?.seen.set(prefix, path)
+    out[prefix] = property
+  }
   if (isScalar(value)) {
-    out[prefix] = value
+    set(value)
     return
   }
   if (Array.isArray(value)) {
     if (value.every(isScalar)) {
-      out[prefix] = value as ScalarValue[]
+      set(value as ScalarValue[])
     } else {
-      out[prefix] = JSON.stringify(value)
+      set(JSON.stringify(value))
     }
     return
   }
   if (typeof value === 'object') {
     if (depth >= maxDepth) {
-      out[prefix] = JSON.stringify(value)
+      set(JSON.stringify(value))
       return
     }
     for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      flattenInto(out, prefix ? `${prefix}_${propertyName(key)}` : propertyName(key), item, depth + 1, maxDepth)
+      const name = keyName(key, `${path}.${key}`, naming)
+      flattenInto(out, prefix ? `${prefix}_${name}` : name, item, depth + 1, maxDepth, `${path}.${key}`, naming)
     }
   }
 }
@@ -103,7 +138,7 @@ function idString(value: unknown): string | undefined {
 }
 
 /** Map one raw provider record; undefined when it has no id. */
-export function mapRecord(raw: any, stream: ParsedStreamSpec): MappedRecord | undefined {
+export function mapRecord(raw: any, stream: ParsedStreamSpec, naming?: NamingOptions): MappedRecord | undefined {
   const externalId = idString(queryOne(raw, stream.id))
   if (externalId === undefined) {
     return undefined
@@ -129,12 +164,14 @@ export function mapRecord(raw: any, stream: ParsedStreamSpec): MappedRecord | un
   // An omitted key drops the whole value, including the `key_child` properties a nested object would become.
   const omitted = new Set((fields?.omit ?? []).map(propertyName))
   let properties: Record<string, PropertyValue> = {}
+  const tracked = naming ? { ...naming, seen: new Map<string, string>() } : undefined
   for (const [key, value] of Object.entries(source)) {
     const name = propertyName(key)
     if (omitted.has(name)) {
       continue
     }
-    flattenInto(properties, rename[name] ?? name, value, 1, maxDepth)
+    const named = naming?.renames?.[key] ?? rename[name] ?? keyName(key, key, naming)
+    flattenInto(properties, named, value, 1, maxDepth, key, tracked)
   }
 
   if (fields?.pick?.length) {

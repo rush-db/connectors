@@ -116,6 +116,7 @@ sources:
           name: keep
           contact.email: hash
           kyc: drop                     # drops the whole kyc object
+          accountID: { as: account_ref }  # a name of its own (see Property names)
       - name: accounts
         label: ACCOUNT
         collection: accounts
@@ -144,7 +145,26 @@ Source field names are not kept as they are: each becomes a snake_case ASCII pro
 - camelCase splits at each lowercase letter or digit followed by a capital: `clientId` → `client_id`, `createdAt` → `created_at`, `accountNumber` → `account_number`, `accountID` → `account_id`, `userIDs` → `user_ids`, `address2Line` → `address2_line`. A run of capitals is not split: `HTTPServer` → `httpserver`, `IBAN` → `iban`.
 - Every other run of characters outside `A-Z`, `a-z` and `0-9` becomes one `_`, and leading or trailing `_` go: `Close Date` → `close_date`, `kebab-case` → `kebab_case`, `a.b` → `a_b`, `__v` → `v`. Non-ASCII letters count as such characters: `größe` → `gr_e`, and a name with no ASCII letter or digit becomes `value`.
 - A name that starts with a digit gets `f_` in front: `2fa` → `f_2fa`.
-- Names that become the same property collide: one record keeps one of the values (`accountID` and `account_id`, `a.b` and `a_b`, two non-ASCII-only names). Nested objects under keys that convert to one label (`contact` and `Contact`) are not merged: both stay separate child records of that label (`CONTACT`), with ids built from the source names (`CLIENT/…/contact`, `CLIENT/…/Contact`). Rename such fields before they are read: aliases in a SQL `query`, or a MongoDB view as the collection.
+- Names that become the same property collide: a record keeps only one of the values (`accountID` and `account_id`, `a.b` and `a_b`). rushdb-sync logs each collision once per stream, naming both source paths, and a key with no ASCII letter or digit too (it becomes `value`, as every such key does). Nested objects under keys that convert to one label (`contact` and `Contact`) are not merged: both stay separate child records of that label (`CONTACT`), with ids built from the source names (`CLIENT/…/contact`, `CLIENT/…/Contact`).
+
+### Renaming a field
+
+Give a source path a name of its own with `fields: { <path>: { as: <name> } }`, on either target. On the default target (RushDB), `fields:` takes only renames; `keep`, `hash` and `drop` are reviewed in RushDB. On the engine target a rename combines with a rule: `{ as: email_work, rule: hash }`.
+
+```yaml
+fields:
+  accountID: { as: account_ref }        # accountID and account_id both stay
+  contact.zipCode: { as: zip_legacy }    # a key of a nested object
+  名前: { as: full_name }
+```
+
+- `as` is a property name as RushDB keeps it (snake_case ASCII, not starting with a digit) and names the key at its own level. On the engine target that is the property of the record holding the key, or the label (upper-cased) of the child record an object becomes. On the default target, nested objects flatten into their parent, so `contact.zipCode: { as: zip_legacy }` gives `contact_zip_legacy`.
+- Names that aren't renamed stay as they were: a rename changes only the property it names.
+- The id and relation fields keep their names: `external_id` and links are built from them. In a collision with one of them, the relation field keeps the property and the warning names the other field to rename.
+- `as` can't be a name rushdb-sync or RushDB writes itself: `external_id`, `synced_at`, `deleted`, `deleted_at`.
+- Renaming a nested object on the engine target changes its records' label but not their ids (ids use source names). On the next run the records under the old label are deleted, like other stale children, and the new label holds them.
+- Two renames to one name in the same place are a config error. So is a rename that still collides with another source path's property: the run stops and names both paths.
+- At startup, rushdb-sync logs each stream's renames (`crm.clients: renames accountID → account_ref`), so a renamed property can always be traced to its source field.
 
 A relation field stays a property too, under its converted name, holding the reference as the key encoding writes it: `clientId` → `client_id: "65f0…"`. The relationship is linked from it.
 

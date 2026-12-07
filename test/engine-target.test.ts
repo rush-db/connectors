@@ -402,6 +402,24 @@ describe('stale nested children', () => {
     expect(ids('HOLDINGS')).toEqual(['CLIENT/C1/holdings/#0', 'CLIENT/C1/holdings/#1', 'CLIENT/b1/holdings/#0', 'CLIENT/b1/holdings/#1'])
   })
 
+  it('removes the old-label records when a nested object is renamed in fields: same ids, new label', async () => {
+    const tables = { clients: [client('c1', { profile: { tier: 'gold' }, holdings: [{ symbol: 'A' }] })], accounts: [] as Row[] }
+    const first = setup({ tables })
+    await first.agent.connect()
+    await first.agent.cycle()
+    expect([first.ids('PROFILE'), first.ids('HOLDINGS')]).toEqual([['CLIENT/c1/profile'], ['CLIENT/c1/holdings/#0']])
+    // The same engine, a config that renames both nested objects.
+    const renamedConfig = parseAgentConfig(
+      CONFIG.replace('          name: keep', "          name: keep\n          profile: { as: membership }\n          holdings: { as: positions }"),
+      env
+    )
+    const agent = new RushDBAgent({ engine: first.engine, config: renamedConfig, driverFor: () => memoryDriver(tables), log: () => undefined })
+    await agent.connect()
+    await agent.cycle()
+    expect([first.ids('MEMBERSHIP'), first.ids('POSITIONS')]).toEqual([['CLIENT/c1/profile'], ['CLIENT/c1/holdings/#0']])
+    expect([first.ids('PROFILE'), first.ids('HOLDINGS')]).toEqual([[], []])
+  })
+
   it('refuses a root id that reads as the id of a nested record, so the cleanup never takes a root for a child', async () => {
     const { agent, requests } = setup({ tables: { clients: [], accounts: [{ _id: 'CLIENT/c1/holdings/#0', clientId: 'c1' }] } })
     await agent.connect()

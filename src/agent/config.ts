@@ -4,6 +4,7 @@ import { parse as parseYaml } from 'yaml'
 import { z } from 'zod'
 
 import { autoExcludes } from '../pii'
+import { propertyName } from '../runtime/mapper'
 
 /*
  * The agent's local configuration. It lives on the customer's host and is
@@ -23,7 +24,41 @@ const relationSchema = z.object({
   direction: z.enum(['in', 'out']).optional()
 })
 
-export const agentStreamSchema = z
+const fieldRuleSchema = z.enum(['keep', 'hash', 'drop'])
+
+/**
+ * `fields:` entries are a rule (`keep`, `hash`, `drop`) or `{ as, rule? }`:
+ * `as` renames the key at its source path. The stream keeps the two apart:
+ * `fields` holds the rules, `renames` the new names, both by source path.
+ */
+const splitFieldEntries = (stream: unknown) => {
+  if (!stream || typeof stream !== 'object' || !('fields' in stream) || !stream.fields || typeof stream.fields !== 'object') {
+    return stream
+  }
+  const fields: Record<string, unknown> = {}
+  const renames: Record<string, unknown> = {}
+  for (const [path, entry] of Object.entries(stream.fields as Record<string, unknown>)) {
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      const { as, rule, ...rest } = entry as Record<string, unknown>
+      if (Object.keys(rest).length) {
+        // Left for the schema to refuse by name.
+        fields[path] = entry
+        continue
+      }
+      renames[path] = as
+      if (rule !== undefined) {
+        fields[path] = rule
+      }
+    } else {
+      fields[path] = entry
+    }
+  }
+  return { ...stream, fields: Object.keys(fields).length ? fields : undefined, renames: Object.keys(renames).length ? renames : undefined }
+}
+
+export const agentStreamSchema = z.preprocess(
+  splitFieldEntries,
+  z
   .object({
     name: z.string().regex(/^[A-Za-z0-9_-]{1,100}$/),
     label: z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,63}$/),
@@ -43,15 +78,32 @@ export const agentStreamSchema = z
     /** A row is a deletion when this column has this value (soft-delete flags). */
     deleted: z.object({ column: z.string(), value: z.unknown().default(true) }).optional(),
     /**
-     * Engine target only: the field doctrine, by source path (`kyc.ssn`, `contact.email`).
-     * Unlisted fields pass unless their name looks like personal data.
+     * Engine target: the field doctrine, by source path (`kyc.ssn`, `contact.email`).
+     * Unlisted fields pass unless their name looks like personal data. Renames
+     * (`{ as }`) are split out into `renames`; they are the only entries the
+     * default target takes.
      */
-    fields: z.record(z.enum(['keep', 'hash', 'drop'])).optional(),
+    fields: z.record(fieldRuleSchema).optional(),
+    /**
+     * Property names by source path, from `fields: { path: { as: name } }`:
+     * the key at that path is read as `name`, for names that would collide
+     * (`accountID` and `account_id`) or that hold no ASCII letter or digit.
+     */
+    renames: z
+      .record(
+        z
+          .string()
+          .refine((name) => name !== '' && propertyName(name) === name, {
+            message: 'as must be a property name as RushDB keeps them: snake_case ASCII, not starting with a digit'
+          })
+      )
+      .optional(),
     batchSize: z.number().int().min(1).max(5000).default(1000)
   })
   .refine((stream) => [stream.table, stream.query, stream.collection].filter(Boolean).length === 1, {
     message: 'A stream has exactly one of table, query or collection'
   })
+)
 export type AgentStreamConfig = z.output<typeof agentStreamSchema>
 
 export const agentSourceSchema = z.object({
@@ -155,6 +207,7 @@ export function parseAgentConfig(text: string, env: NodeJS.ProcessEnv = process.
       if (config.rushdb.target === 'platform' && stream.fields) {
         throw new Error(`${id}: fields is for the engine target; with RushDB the field doctrine is reviewed there`)
       }
+      checkRenames(id, source, stream)
     }
   }
   for (const source of config.sources) {
@@ -183,6 +236,30 @@ export function insecureUrlWarning(config: AgentConfig): string | undefined {
 
 /** The column holding a stream's id (`_id` for MongoDB streams that keep the default). */
 export const idColumnOf = (source: { type: string }, stream: { id: string }) => (source.type === 'mongodb' && stream.id === 'id' ? '_id' : stream.id)
+
+/** Properties written by rushdb-sync and RushDB, on roots and children: the id, the sync time, soft deletions. */
+const RESERVED_NAMES = new Set(['external_id', 'synced_at', 'deleted', 'deleted_at'])
+
+/** Renames: never the id or a relation field (what links and external_id are built from), never two paths to one name. */
+function checkRenames(id: string, source: AgentSourceConfig, stream: AgentStreamConfig) {
+  const renames = stream.renames ?? {}
+  const keyFields = new Set([idColumnOf(source, stream), ...(stream.relations ?? []).map((relation) => relation.field)])
+  const byName = new Map<string, string>()
+  for (const [path, name] of Object.entries(renames)) {
+    if (RESERVED_NAMES.has(name)) {
+      throw new Error(`${id}: fields renames ${path} to ${name}, which rushdb-sync and RushDB write themselves; choose another name`)
+    }
+    if (keyFields.has(path)) {
+      throw new Error(`${id}: ${path} is the id or a relation field and keeps its name; rename the other field it collides with`)
+    }
+    const parent = path.includes('.') ? path.slice(0, path.lastIndexOf('.')) : ''
+    const other = byName.get(`${parent}\u0000${name}`)
+    if (other) {
+      throw new Error(`${id}: fields renames both ${other} and ${path} to ${name}; give them different names`)
+    }
+    byName.set(`${parent}\u0000${name}`, path)
+  }
+}
 
 /** Engine target: the id leaves as external_id, so it must follow the doctrine like every other field. */
 function checkEngineDoctrine(sources: AgentSourceConfig[], hasHashKey: boolean) {
