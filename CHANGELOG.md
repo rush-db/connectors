@@ -1,5 +1,29 @@
 # @rushdb/connectors
 
+## 0.3.0
+
+### Minor Changes
+
+- 40567d2: rushdb-sync: an engine target (`rushdb: { target: engine, url, tenant, token }`) writes straight to a standalone RushDB engine over Protocol v1.
+
+  - Streams are ingested merged by `external_id`, so a re-run updates instead of duplicating.
+  - Nested objects become child records, with ids derived from the root's label, the root's id and the path. Relations become relationships.
+  - The field doctrine comes from each stream's `fields:` (`keep`, `hash` or `drop` by source path), on top of the default rules for fields nobody reviewed. The id follows it too.
+  - Ids outside the key encoding (ObjectId, string, int32/int64, UUID, or a document of these) are refused.
+  - `http://` reaches only loopback or the hosts listed in `allowInsecureHosts`.
+
+  The key encoding is pinned by golden vectors in `test/vectors/key-encoding.json`. Configs without a `target` keep working as before.
+
+  With the default target, `http://` to a host other than loopback still works, but it now prints a warning at startup.
+
+### Patch Changes
+
+- 13a4d99: rushdb-sync: MongoDB streams now read past their first page. A page position is stored as JSON, so an ObjectId, UUID, Long or Decimal128 `_id` and a date cursor were compared as strings in the next page's filter, and MongoDB never matches a string against those types. A collection with such ids and no cursor stopped after its first page, and a stream with a date cursor found no rows after its first checkpoint. Positions now record the type of each value (`idType`, `cursorType`) and the MongoDB driver restores it.
+
+  A MongoDB checkpoint saved by an earlier release has no types: the stream is read from the start once (records are upserted by their ids, so nothing is duplicated), with a warning in the log, and continues from typed checkpoints after that.
+
+- 85fe0ee: rushdb-sync: MongoDB streams page by a BSON Timestamp cursor and by a compound document `_id` (kept as canonical Extended JSON, so field order and the types inside survive). Before, such a stream was read from the start every cycle, with a warning that wrongly called its checkpoint old. An id or cursor of a type that still can't be paged by (binary data that is not a UUID, a regular expression, MinKey/MaxKey, code) now fails its stream with an error naming the field and type, before anything is sent.
+
 ## 0.2.0
 
 ### Minor Changes
