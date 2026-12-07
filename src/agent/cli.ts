@@ -1,6 +1,5 @@
-import { mapRecord } from '../runtime/mapper'
 import { applyFieldPolicy, AUTO_POLICY, profileFields } from '../pii'
-import { RushDBAgent, AGENT_VERSION, normalizeValue, streamSpecOf } from './agent'
+import { RushDBAgent, AGENT_VERSION } from './agent'
 import { AgentClient } from './client'
 import { EngineClient } from './engine-client'
 import { insecureUrlWarning, loadAgentConfig, resolveConfigPath, SAMPLE_CONFIG, streamId, type AgentConfig } from './config'
@@ -66,13 +65,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           const id = streamId(source, stream)
           const policy = description?.streams.find((candidate) => candidate.stream === id)?.policy ?? AUTO_POLICY
           const rows = await agent['drivers'].get(source.name)!.sample(stream, 3)
-          const spec = streamSpecOf(source, stream)
-          const preview = rows.map((row) => {
-            const mapped = mapRecord(normalizeValue(row), spec)
-            return mapped ? applyFieldPolicy(mapped.properties, policy, description?.hashKey) : undefined
-          })
+          const mappedRows = agent.mapRows(source, stream, rows)
+          const preview = mappedRows.map((mapped) => (mapped ? applyFieldPolicy(mapped.properties, policy, description?.hashKey) : undefined))
           process.stdout.write(`\n## ${id} → ${stream.label} (policy: ${policy.mode})\n${JSON.stringify(preview, null, 2)}\n`)
-          const fields = profileFields(rows.map((row) => mapRecord(normalizeValue(row), spec)?.properties ?? {}))
+          const fields = profileFields(mappedRows.map((mapped) => mapped?.properties ?? {}))
           const flagged = fields.filter((field) => field.pii)
           if (flagged.length) {
             process.stdout.write(`Looks personal: ${flagged.map((field) => `${field.name} (${field.pii!.kind})`).join(', ')}\n`)

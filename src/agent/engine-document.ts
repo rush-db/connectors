@@ -1,5 +1,5 @@
 import { autoExcludes, hashPiiValue } from '../pii'
-import { propertyName } from '../runtime/mapper'
+import { propertyName, type NamingOptions } from '../runtime/mapper'
 import { idColumnOf, streamId } from './config'
 import { childKey, encodeKey, hashKey as hashExactKey, KeyEncodingError, type KeyPathSegment } from './key-encoding'
 import { normalizeValue } from './normalize'
@@ -36,12 +36,18 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
 /** The child label of a nested key. */
 export const childLabel = (key: string) => propertyName(key).toUpperCase()
 
-/** The engine document of a row; undefined when the row has no id. */
+/**
+ * The engine document of a row; undefined when the row has no id. Keys are
+ * named by `stream.renames` where it names their source path; `naming` hears
+ * of two paths that become one property of a record, and of keys with no
+ * ASCII letter or digit.
+ */
 export function engineDocument(
   source: AgentSourceConfig,
   stream: AgentStreamConfig,
   row: Row,
-  hashKey?: string
+  hashKey?: string,
+  naming?: Pick<NamingOptions, 'onCollision' | 'onUnnamed'>
 ): Record<string, unknown> | undefined {
   const idColumn = idColumnOf(source, stream)
   const rules = stream.fields ?? {}
@@ -73,8 +79,34 @@ export function engineDocument(
   }
   const relationFields = new Set((stream.relations ?? []).map((relation) => relation.field))
 
+  const renames = stream.renames ?? {}
   const build = (object: Record<string, unknown>, path: KeyPathSegment[], sourcePath: string[], raw?: Row) => {
     const out: Record<string, unknown> = {}
+    // Which source path each property of this record came from.
+    const seen = new Map<string, string>()
+    const nameOf = (key: string, fieldPath: string) => {
+      const renamed = renames[fieldPath]
+      if (renamed !== undefined) {
+        return renamed
+      }
+      if (!/[A-Za-z0-9]/.test(key)) {
+        naming?.onUnnamed?.(fieldPath)
+      }
+      return propertyName(key)
+    }
+    const set = (key: string, fieldPath: string, value: unknown) => {
+      const name = nameOf(key, fieldPath)
+      const first = seen.get(name)
+      if (first !== undefined && first !== fieldPath) {
+        naming?.onCollision?.(name, first, fieldPath)
+        if (raw && relationFields.has(first)) {
+          // A reference keeps its property: the link joins on it.
+          return
+        }
+      }
+      seen.set(name, fieldPath)
+      out[name] = value
+    }
     for (const [key, value] of Object.entries(object)) {
       const fieldPath = [...sourcePath, key].join('.')
       const rule = rules[fieldPath]
@@ -89,22 +121,25 @@ export function engineDocument(
         // A reference: the target's external_id, encoded (and hashed) the same way, so the link can join on it.
         // Several references in an array: a multi-value property, which a link matches on any of its values.
         const reference = raw[key]
-        out[propertyName(key)] =
+        set(
+          key,
+          fieldPath,
           Array.isArray(reference) ?
             reference.map((item) => sentKey(item, 'relation field', key)).filter((item) => item !== undefined && item !== null)
           : (sentKey(reference, 'relation field', key) ?? null)
+        )
         continue
       }
       if (rule === 'hash') {
         const result = hashed(value)
         if (result !== undefined) {
-          out[propertyName(key)] = result
+          set(key, fieldPath, result)
         }
         continue
       }
       const objects = Array.isArray(value) && value.length > 0 && value.every(isPlainObject)
       if (isPlainObject(value) || objects) {
-        const label = childLabel(key)
+        const label = nameOf(key, fieldPath).toUpperCase()
         const children = (isPlainObject(value) ? [value] : (value as Array<Record<string, unknown>>)).map((child, index) => {
           const childPath = isPlainObject(value) ? [...path, key] : [...path, key, index]
           return { ...build(child, childPath, [...sourcePath, key]), external_id: childKey(stream.label, rootKey, childPath) }
@@ -113,7 +148,7 @@ export function engineDocument(
         out[label] = existing === undefined && isPlainObject(value) ? children[0] : [...(existing === undefined ? [] : [existing].flat()), ...children]
         continue
       }
-      out[propertyName(key)] = Array.isArray(value) && !value.every((item) => item === null || typeof item !== 'object') ? JSON.stringify(value) : value
+      set(key, fieldPath, Array.isArray(value) && !value.every((item) => item === null || typeof item !== 'object') ? JSON.stringify(value) : value)
     }
     return out
   }

@@ -1,7 +1,7 @@
 import { appendFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 
-import { mapRecord, propertyName } from '../runtime/mapper'
+import { mapRecord, propertyName, type NamingOptions } from '../runtime/mapper'
 import { applyFieldPolicy, profileFields, type FieldPolicy } from '../pii'
 import { streamSpecSchema } from '../spec'
 import { AgentApiError, type AgentClient, type AgentDescription, type RemoteStream } from './client'
@@ -125,6 +125,46 @@ export class RushDBAgent {
   private versions: string[] = []
   /** Streams already warned about a key sent differently than before. */
   private warnedKeys = new Set<string>()
+  /** Naming warnings already logged (once per stream and paths). */
+  private warnedNames = new Set<string>()
+
+  /**
+   * How a stream's rows hear of names: two source paths that become one
+   * property are a warning (the later value is kept), or a config error when
+   * one of them is renamed; a key with no ASCII letter or digit is a warning.
+   */
+  private namingFor(source: AgentSourceConfig, stream: AgentStreamConfig): NamingOptions {
+    const id = streamId(source, stream)
+    const renamed = new Set(Object.keys(stream.renames ?? {}))
+    // The id and relation fields keep their names (links and external_id are built from them).
+    const keyFields = new Set([idColumnOf(source, stream), ...(stream.relations ?? []).map((relation) => relation.field)])
+    const warn = (message: string) => {
+      if (!this.warnedNames.has(message)) {
+        this.warnedNames.add(message)
+        this.log(message)
+      }
+    }
+    return {
+      renames: stream.renames,
+      onCollision: (name, first, second) => {
+        const [path, other] = renamed.has(second) ? [second, first] : [first, second]
+        if (renamed.has(path)) {
+          throw new Error(`${id}: ${path} is renamed in fields but still becomes the property ${name}, as ${other} does; choose another name`)
+        }
+        const kept = keyFields.has(first) ? first : keyFields.has(second) ? second : undefined
+        const rename = kept === second ? first : second
+        warn(
+          `${id}: ${first} and ${second} both become the property ${name}, so a record keeps only ` +
+            `${kept ? `${kept}, which links are built from` : 'one of the values'}; set fields: { ${JSON.stringify(rename)}: { as: <name> } } to keep both`
+        )
+      },
+      onUnnamed: (path) =>
+        warn(
+          `${id}: ${path} has no ASCII letter or digit and becomes the property value, as every such key does; ` +
+            `set fields: { ${JSON.stringify(path)}: { as: <name> } }`
+        )
+    }
+  }
   private readonly log: (message: string) => void
 
   constructor(private readonly options: Options) {
@@ -150,6 +190,15 @@ export class RushDBAgent {
 
   async connect(): Promise<string[]> {
     this.versions = []
+    for (const source of this.config.sources) {
+      for (const stream of source.streams) {
+        const renames = Object.entries(stream.renames ?? {})
+        if (renames.length) {
+          // A renamed property is never a mystery in RushDB: the log says where it comes from.
+          this.log(`${streamId(source, stream)}: renames ${renames.map(([path, name]) => `${path} → ${name}`).join(', ')}`)
+        }
+      }
+    }
     for (const source of this.config.sources) {
       const driver = (this.options.driverFor ?? createDriver)(source)
       const version = await driver.connect()
@@ -190,9 +239,8 @@ export class RushDBAgent {
     for (const source of this.config.sources) {
       const driver = this.drivers.get(source.name)!
       for (const stream of source.streams) {
-        const rows = (await driver.sample(stream, sampleSize)).map((row) => normalizeValue(row) as Row)
-        const spec = streamSpecOf(source, stream)
-        const properties = rows.map((row) => mapRecord(row, spec)?.properties ?? {})
+        // The names a batch would carry, so the review in RushDB sees renamed fields as they arrive.
+        const properties = this.mapRows(source, stream, await driver.sample(stream, sampleSize)).map((mapped) => mapped?.properties ?? {})
         streams.push({
           stream: streamId(source, stream),
           fields: profileFields(properties).map(({ example: _example, ...field }) => field)
@@ -203,20 +251,17 @@ export class RushDBAgent {
     return streams.length
   }
 
-  /** Map rows to records and apply the doctrine; rows that cannot be mapped become errors. */
-  prepare(
-    source: AgentSourceConfig,
-    stream: AgentStreamConfig,
-    rows: Row[],
-    policy: FieldPolicy,
-    hashKey: string
-  ): { records: MappedRecord[]; errors: Array<{ message: string }> } {
+  /**
+   * Rows as the default target maps them, before the doctrine: ids and
+   * references as the source holds them, renames applied, collisions
+   * reported. Undefined for a row without an id.
+   */
+  mapRows(source: AgentSourceConfig, stream: AgentStreamConfig, rows: Row[]): Array<MappedRecord | undefined> {
     const spec = streamSpecOf(source, stream)
-    const records: MappedRecord[] = []
-    const errors: Array<{ message: string }> = []
     const id = streamId(source, stream)
     const keyFields = [idColumnOf(source, stream), ...(stream.relations ?? []).map((relation) => relation.field)]
-    for (const row of rows) {
+    const naming = this.namingFor(source, stream)
+    return rows.map((row) => {
       const normalized = normalizeValue(row) as Row
       for (const field of keyFields) {
         // Keys follow the key encoding: a string stays as it is, even one that reads as a datetime.
@@ -232,7 +277,21 @@ export class RushDBAgent {
         }
         normalized[field] = key
       }
-      const mapped = mapRecord(normalized, spec)
+      return mapRecord(normalized, spec, naming)
+    })
+  }
+
+  /** Map rows to records and apply the doctrine; rows that cannot be mapped become errors. */
+  prepare(
+    source: AgentSourceConfig,
+    stream: AgentStreamConfig,
+    rows: Row[],
+    policy: FieldPolicy,
+    hashKey: string
+  ): { records: MappedRecord[]; errors: Array<{ message: string }> } {
+    const records: MappedRecord[] = []
+    const errors: Array<{ message: string }> = []
+    for (const mapped of this.mapRows(source, stream, rows)) {
       if (!mapped) {
         errors.push({ message: `A row without ${stream.id}` })
         continue
@@ -344,10 +403,11 @@ export class RushDBAgent {
   /** The engine documents of rows, after the stream's local field doctrine; rows without an id become errors. */
   engineDocuments(source: AgentSourceConfig, stream: AgentStreamConfig, rows: Row[]) {
     const hashKey = this.config.rushdb.target === 'engine' ? this.config.rushdb.hashKey : undefined
+    const naming = this.namingFor(source, stream)
     const documents: Array<Record<string, unknown>> = []
     const errors: Array<{ message: string }> = []
     for (const row of rows) {
-      const document = engineDocument(source, stream, row, hashKey)
+      const document = engineDocument(source, stream, row, hashKey, naming)
       if (document) {
         documents.push(document)
       } else {

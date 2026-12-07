@@ -117,4 +117,33 @@ sources:
     expect(link).toMatchObject({ created: 0, skippedExisting: 30 })
     await agent.close()
   })
+
+  it('removes the old-label records when nested objects are renamed in fields', async () => {
+    const config = parseAgentConfig(
+      `
+rushdb: { target: engine, url: ${url}, tenant: ${tenant}, token: ${token}, allowInsecure: true }
+sources:
+  - name: wealth
+    type: mongodb
+    url: mongodb://unused
+    streams:
+      - name: clients
+        label: CLIENT
+        collection: clients
+        batchSize: 7
+        fields: { contact: { as: person }, holdings: { as: positions } }
+      - name: accounts
+        label: ACCOUNT
+        collection: accounts
+        relations: [{ type: HOLDS, target: wealth.clients, field: clientId, direction: in }]
+`,
+      {}
+    )
+    const renamed = new RushDBAgent({ engine, config, driverFor: () => memoryDriver({ clients, accounts }), log: () => undefined })
+    await renamed.connect()
+    await renamed.cycle()
+    // After the previous test: 15 contacts, 45 holdings; the same records now carry the new labels.
+    expect(await Promise.all(['PERSON', 'POSITIONS', 'CONTACT', 'HOLDINGS', 'OTHER'].map(total))).toEqual([15, 45, 0, 0, 1])
+    await renamed.close()
+  })
 })
