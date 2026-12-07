@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
 import { AGENT_VERSION, AgentClient, interpolateEnv, normalizeValue, pageQuery, parseAgentConfig, RushDBAgent, SAMPLE_CONFIG } from '../src/agent'
-import { resolveConfigPath } from '../src/agent/config'
+import { insecureUrlWarning, resolveConfigPath } from '../src/agent/config'
 import { hashPiiValue } from '../src/pii'
 import { createMockFetch, noSleep } from '../src/testing'
 
@@ -49,6 +49,20 @@ describe('agent config', () => {
     expect(() =>
       parseAgentConfig(CONFIG.replace('target: wh.accounts', 'target: wh.nope'), { TOKEN: 'rag_x_secretsecretsecretsecret' })
     ).toThrow(/not a stream/)
+  })
+})
+
+describe('http:// to RushDB', () => {
+  const env = { TOKEN: 'rag_x_secretsecretsecretsecret' }
+  const at = (url: string) => parseAgentConfig(CONFIG.replace('https://rushdb.example.com', url).replace('  token:', '  allowInsecure: true\n  token:'), env)
+
+  it('still works beyond loopback, with a warning', () => {
+    expect(insecureUrlWarning(at('http://rushdb.internal:3000'))).toBe(
+      'rushdb.url uses http:// to rushdb.internal: the token and every batch cross the network unencrypted; use https:// unless that network is trusted'
+    )
+    expect(insecureUrlWarning(at('http://localhost:3000'))).toBeUndefined()
+    expect(insecureUrlWarning(at('http://[::1]:3000'))).toBeUndefined()
+    expect(insecureUrlWarning(at('https://rushdb.example.com'))).toBeUndefined()
   })
 })
 

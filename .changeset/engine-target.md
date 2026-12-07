@@ -11,3 +11,5 @@ rushdb-sync: an engine target (`rushdb: { target: engine, url, tenant, token }`)
 - `http://` reaches only loopback or the hosts listed in `allowInsecureHosts`.
 
 The key encoding is pinned by golden vectors in `test/vectors/key-encoding.json`. Configs without a `target` keep working as before.
+
+With the default target, `http://` to a host other than loopback still works, but it now prints a warning at startup.

@@ -172,6 +172,15 @@ export function parseAgentConfig(text: string, env: NodeJS.ProcessEnv = process.
   return config
 }
 
+/** A warning for RushDB (the platform target) reached over http:// beyond loopback; undefined when there is nothing to warn about. */
+export function insecureUrlWarning(config: AgentConfig): string | undefined {
+  if (config.rushdb.target !== 'platform' || config.rushdb.url.startsWith('https://')) {
+    return undefined
+  }
+  const host = new URL(config.rushdb.url).hostname
+  return LOOPBACK.has(host) ? undefined : `rushdb.url uses http:// to ${host}: the token and every batch cross the network unencrypted; use https:// unless that network is trusted`
+}
+
 /** The column holding a stream's id (`_id` for MongoDB streams that keep the default). */
 export const idColumnOf = (source: { type: string }, stream: { id: string }) => (source.type === 'mongodb' && stream.id === 'id' ? '_id' : stream.id)
 

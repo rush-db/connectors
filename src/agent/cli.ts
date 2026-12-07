@@ -3,7 +3,7 @@ import { applyFieldPolicy, AUTO_POLICY, profileFields } from '../pii'
 import { RushDBAgent, AGENT_VERSION, normalizeValue, streamSpecOf } from './agent'
 import { AgentClient } from './client'
 import { EngineClient } from './engine-client'
-import { loadAgentConfig, resolveConfigPath, SAMPLE_CONFIG, streamId, type AgentConfig } from './config'
+import { insecureUrlWarning, loadAgentConfig, resolveConfigPath, SAMPLE_CONFIG, streamId, type AgentConfig } from './config'
 
 const HELP = `rushdb-sync ${AGENT_VERSION}: syncs databases on your network into RushDB, outbound only.
 
@@ -33,6 +33,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     return 0
   }
   const config = loadAgentConfig(resolveConfigPath(argv))
+  const warning = insecureUrlWarning(config)
+  if (warning) {
+    process.stderr.write(`rushdb-sync: warning: ${warning}\n`)
+  }
   const target = config.rushdb
   const controller = new AbortController()
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
