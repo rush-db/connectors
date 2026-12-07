@@ -9,7 +9,9 @@ import { streamId, type AgentConfig, type AgentSourceConfig, type AgentStreamCon
 import { createDriver, isUntypedPosition, positionType, type Position, type Row, type SourceDriver } from './drivers'
 import { engineDocument, idColumnOf } from './engine-document'
 import { EngineApiError, type EngineClient } from './engine-client'
+import { childKey } from './key-encoding'
 import { normalizeValue } from './normalize'
+import { childLabelsBelow, recordCountOf, removeStaleChildren } from './stale-children'
 
 import { AGENT_VERSION } from './version'
 
@@ -121,6 +123,8 @@ type Options = {
 export class RushDBAgent {
   private drivers = new Map<string, SourceDriver>()
   private versions: string[] = []
+  /** Streams already warned about a key sent differently than before. */
+  private warnedKeys = new Set<string>()
   private readonly log: (message: string) => void
 
   constructor(private readonly options: Options) {
@@ -210,8 +214,25 @@ export class RushDBAgent {
     const spec = streamSpecOf(source, stream)
     const records: MappedRecord[] = []
     const errors: Array<{ message: string }> = []
+    const id = streamId(source, stream)
+    const keyFields = [idColumnOf(source, stream), ...(stream.relations ?? []).map((relation) => relation.field)]
     for (const row of rows) {
-      const mapped = mapRecord(normalizeValue(row), spec)
+      const normalized = normalizeValue(row) as Row
+      for (const field of keyFields) {
+        // Keys follow the key encoding: a string stays as it is, even one that reads as a datetime.
+        const raw = row[field]
+        const sent = normalized[field]
+        const key = Array.isArray(raw) && Array.isArray(sent) ? raw.map((item, index) => (typeof item === 'string' ? item : sent[index])) : typeof raw === 'string' ? raw : sent
+        if (!this.warnedKeys.has(id) && JSON.stringify(key) !== JSON.stringify(sent)) {
+          this.warnedKeys.add(id)
+          this.log(
+            `${id}: ${field} ${JSON.stringify(key)} is sent as it is now; before rushdb-sync 0.4 it was sent as ${JSON.stringify(sent)}, ` +
+              'so records synced before keep that id next to the new ones (docs/sync.md: ids that read as datetimes)'
+          )
+        }
+        normalized[field] = key
+      }
+      const mapped = mapRecord(normalized, spec)
       if (!mapped) {
         errors.push({ message: `A row without ${stream.id}` })
         continue
@@ -379,6 +400,9 @@ export class RushDBAgent {
 
   private async ingestStream(engine: EngineClient, source: AgentSourceConfig, stream: AgentStreamConfig, driver: SourceDriver) {
     const id = streamId(source, stream)
+    // The labels this stream's nested records have, read at its first cleanup in the cycle.
+    let childLabels: Set<string> | undefined
+    const childPrefixes = this.config.sources.flatMap((each) => each.streams.map((other) => childKey(other.label, '', [])))
     let position: Position = {}
     let sent = 0
     let written = 0
@@ -394,12 +418,31 @@ export class RushDBAgent {
       for (const error of errors) {
         this.log(`${id}: ${error.message}`)
       }
+      for (const document of documents) {
+        const prefix = childPrefixes.find((start) => String(document.external_id).startsWith(start))
+        if (prefix) {
+          // It begins like a nested record's id of a stream, so the stale-child cleanup could take it for one.
+          throw new Error(`${id}: the id ${JSON.stringify(document.external_id)} reads as the id of a nested record of ${prefix.slice(0, -1)}`)
+        }
+      }
       for (const chunk of ingestChunks(documents)) {
+        const retries = engine.retries
         // `rewrite`: a matched record holds exactly what the source holds now, so a field the doctrine drops later is removed too.
         const result = await engine.ingest(stream.label, chunk, { mergeBy: ['external_id'], mergeStrategy: 'rewrite' })
         sent += chunk.length
         written += chunk.length
-        this.audit({ event: 'batch', target: 'engine', stream: id, records: chunk.length, ingested: result.count })
+        // Children these roots no longer hold go, only after a complete ingest without retries. A row without an id
+        // is not in `chunk`: it has no children to keep, and it leaves the other rows' cleanup as it is.
+        const expected = recordCountOf(chunk)
+        const retried = engine.retries !== retries
+        const clean = !retried && result.count === expected
+        const removed = clean ? await removeStaleChildren(engine, stream.label, chunk, (childLabels ??= await childLabelsBelow(engine, stream.label))) : 0
+        if (!clean) {
+          this.log(
+            `${id}: kept the old nested records of ${chunk.length} rows this cycle (${retried ? 'the ingest was retried' : `${result.count} of ${expected} records ingested`})`
+          )
+        }
+        this.audit({ event: 'batch', target: 'engine', stream: id, records: chunk.length, ingested: result.count, staleChildren: clean ? removed : 'skipped' })
       }
       position = next
       if (rows.length < stream.batchSize) {

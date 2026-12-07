@@ -32,6 +32,26 @@
       "externalId": "2024-01-02 03:04:05"
     },
     {
+      "name": "string that looks like a datetime with a fraction stays as is",
+      "_id": "2024-01-02 03:04:05.250",
+      "externalId": "2024-01-02 03:04:05.250"
+    },
+    {
+      "name": "string that looks like an ISO datetime stays as is",
+      "_id": "2024-01-02T03:04:05.000Z",
+      "externalId": "2024-01-02T03:04:05.000Z"
+    },
+    {
+      "name": "string that looks like a date stays as is",
+      "_id": "2024-01-02",
+      "externalId": "2024-01-02"
+    },
+    {
+      "name": "string that looks like a time stays as is",
+      "_id": "10:30",
+      "externalId": "10:30"
+    },
+    {
       "name": "string of digits",
       "_id": "0042",
       "externalId": "0042"
@@ -361,6 +381,110 @@
       "hashKey": "demo-hash-key-0123456789",
       "rootKey": " aB3x ",
       "externalId": "ca0a99dad14bac19a3a6ecad1259aed3d05530520c382c955ab695be10a9802c"
+    }
+  ],
+  "names": [
+    {
+      "name": "camelCase: clientId",
+      "source": "clientId",
+      "property": "client_id",
+      "childLabel": "CLIENT_ID"
+    },
+    {
+      "name": "camelCase: createdAt",
+      "source": "createdAt",
+      "property": "created_at",
+      "childLabel": "CREATED_AT"
+    },
+    {
+      "name": "camelCase: accountNumber",
+      "source": "accountNumber",
+      "property": "account_number",
+      "childLabel": "ACCOUNT_NUMBER"
+    },
+    {
+      "name": "acronym at the end: accountID",
+      "source": "accountID",
+      "property": "account_id",
+      "childLabel": "ACCOUNT_ID"
+    },
+    {
+      "name": "acronym, plural: userIDs",
+      "source": "userIDs",
+      "property": "user_ids",
+      "childLabel": "USER_IDS"
+    },
+    {
+      "name": "acronym at the start (no break inside a run of capitals): HTTPServer",
+      "source": "HTTPServer",
+      "property": "httpserver",
+      "childLabel": "HTTPSERVER"
+    },
+    {
+      "name": "all capitals: IBAN",
+      "source": "IBAN",
+      "property": "iban",
+      "childLabel": "IBAN"
+    },
+    {
+      "name": "digits inside: address2Line",
+      "source": "address2Line",
+      "property": "address2_line",
+      "childLabel": "ADDRESS2_LINE"
+    },
+    {
+      "name": "digits at the end: line2",
+      "source": "line2",
+      "property": "line2",
+      "childLabel": "LINE2"
+    },
+    {
+      "name": "leading digit: 2fa",
+      "source": "2fa",
+      "property": "f_2fa",
+      "childLabel": "F_2FA"
+    },
+    {
+      "name": "already snake_case: already_snake",
+      "source": "already_snake",
+      "property": "already_snake",
+      "childLabel": "ALREADY_SNAKE"
+    },
+    {
+      "name": "space: Close Date",
+      "source": "Close Date",
+      "property": "close_date",
+      "childLabel": "CLOSE_DATE"
+    },
+    {
+      "name": "hyphen: kebab-case",
+      "source": "kebab-case",
+      "property": "kebab_case",
+      "childLabel": "KEBAB_CASE"
+    },
+    {
+      "name": "dot in a key: a.b",
+      "source": "a.b",
+      "property": "a_b",
+      "childLabel": "A_B"
+    },
+    {
+      "name": "leading underscores: __v",
+      "source": "__v",
+      "property": "v",
+      "childLabel": "V"
+    },
+    {
+      "name": "non-ASCII letters become separators: größe",
+      "source": "größe",
+      "property": "gr_e",
+      "childLabel": "GR_E"
+    },
+    {
+      "name": "non-ASCII only: 名前",
+      "source": "名前",
+      "property": "value",
+      "childLabel": "VALUE"
     }
   ]
 }

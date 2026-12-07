@@ -32,10 +32,31 @@ export type LinkCommand = {
 
 export type LinkResult = { kind: 'linked'; created: number; skippedExisting: number }
 
+export type SearchQuery = { labels?: string[]; predicate?: Record<string, unknown>; offset?: number; limit?: number }
+
+export type RecordsResult = {
+  kind: 'records'
+  records: Array<{ id: string; label: string; properties: Record<string, unknown> }>
+  total: number
+}
+
+export type MutationResult = { kind: 'mutation'; affected: number }
+
+export type SchemaResult = {
+  kind: 'schema'
+  schema: { relationships?: Array<{ sourceLabel: string; targetLabel: string; type: string; count: number }> }
+}
+
+/** The relationship type nested ingest joins a parent to its children with. */
+export const NESTED_RELATION = '__RUSHDB__RELATION__DEFAULT__'
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 /** A standalone RushDB engine over Protocol v1 (`POST /protocol/v1/execute`). */
 export class EngineClient {
+  /** Requests sent again after a failure or a retryable error, since the client was made. */
+  retries = 0
+
   constructor(
     private readonly baseUrl: string,
     private readonly token: string,
@@ -65,6 +86,7 @@ export class EngineClient {
         })
       } catch (error) {
         if (attempt < maxRetries) {
+          this.retries++
           await wait(Math.min(60_000, 1000 * 2 ** attempt))
           continue
         }
@@ -84,6 +106,7 @@ export class EngineClient {
       const error = typeof data?.error === 'object' ? data.error : { code: typeof data?.error === 'string' ? data.error : undefined }
       const retryable = error.retryable === true || ((response.status === 502 || response.status === 504) && error.retryable === undefined)
       if (retryable && attempt < maxRetries) {
+        this.retries++
         await wait(Math.min(60_000, 1000 * 2 ** attempt))
         continue
       }
@@ -101,6 +124,21 @@ export class EngineClient {
 
   ingest(label: string, documents: Array<Record<string, unknown>>, options: IngestOptions) {
     return this.execute<IngestResult>({ kind: 'ingest', ingest: { kind: 'documents', label, documents, options } })
+  }
+
+  /** The tenant's schema catalog: labels, properties and relationship shapes. */
+  schema() {
+    return this.execute<SchemaResult>({ kind: 'describe', describe: { kind: 'schema', query: {} } })
+  }
+
+  /** Records matching a search query. */
+  records(query: SearchQuery) {
+    return this.execute<RecordsResult>({ kind: 'query', query: { kind: 'records', query } })
+  }
+
+  /** Delete the records matching a search query, with their relationships. */
+  deleteRecords(query: SearchQuery) {
+    return this.execute<MutationResult>({ kind: 'mutate', mutation: { kind: 'deleteRecords', query } })
   }
 
   /** Link records of two labels whose join properties hold the same value; existing edges are skipped. */
