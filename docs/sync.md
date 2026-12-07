@@ -161,6 +161,7 @@ fields:
 - `as` is a property name as RushDB keeps it (snake_case ASCII, not starting with a digit) and names the key at its own level. On the engine target that is the property of the record holding the key, or the label (upper-cased) of the child record an object becomes. On the default target, nested objects flatten into their parent, so `contact.zipCode: { as: zip_legacy }` gives `contact_zip_legacy`.
 - Names that aren't renamed stay as they were: a rename changes only the property it names.
 - The id and relation fields keep their names: `external_id` and links are built from them. In a collision with one of them, the relation field keeps the property and the warning names the other field to rename.
+- On the default target the field review in RushDB sees the new name, so a rename away from a personal-looking name (`customerEmail: { as: contact_ref }`) loses the name-based PII signal; detection by value still applies. Rename personal fields to names that still say what they hold.
 - `as` can't be a name rushdb-sync or RushDB writes itself: `external_id`, `synced_at`, `deleted`, `deleted_at`.
 - Renaming a nested object on the engine target changes its records' label but not their ids (ids use source names). On the next run the records under the old label are deleted, like other stale children, and the new label holds them.
 - Two renames to one name in the same place are a config error. So is a rename that still collides with another source path's property: the run stops and names both paths.
