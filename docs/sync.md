@@ -78,6 +78,71 @@ Each page is a keyset query: rows after the last `(cursor, id)` seen, ordered by
 - Index the cursor and id columns (`(updated_at, id)`) on large tables.
 - Hard deletes are not visible to a polling reader: use a soft-delete column, or re-read without a cursor.
 
+## Engine target: a standalone RushDB engine
+
+By default rushdb-sync reports to RushDB, which holds each connection's settings, field review and checkpoints. With `target: engine` it writes straight to a RushDB engine over Protocol v1 instead, with nothing in between: useful when you run the engine on its own (`rushdb/rushdb` image) on your network.
+
+```yaml
+rushdb:
+  target: engine
+  url: http://rushdb.internal:3000      # POST /protocol/v1/execute
+  tenant: crm-data                      # multitenant engines; omit for a single-tenant one
+  token: ${RUSHDB_ENGINE_TOKEN}         # a capability token with write on the tenant
+  hashKey: ${RUSHDB_SYNC_HASH_KEY}      # for fields: hash (at least 16 characters)
+  intervalMinutes: 60                   # between cycles of run
+  allowInsecure: true                   # http:// to loopback (localhost, 127.0.0.1, ::1) …
+  allowInsecureHosts: [rushdb]          # … or to these hosts (compose service names); anything else needs https://
+
+sources:
+  - name: wealth
+    type: mongodb
+    url: ${MONGO_URL}
+    streams:
+      - name: clients
+        label: CLIENT
+        collection: clients
+        fields:                         # the field doctrine, by source path
+          name: keep
+          contact.email: hash
+          kyc: drop                     # drops the whole kyc object
+      - name: accounts
+        label: ACCOUNT
+        collection: accounts
+        relations:
+          - { type: HOLDS, target: wealth.clients, field: clientId, direction: in }
+```
+
+What changes against the default target:
+
+| | Default target (RushDB) | Engine target |
+| --- | --- | --- |
+| Field doctrine | Reviewed in RushDB after `rushdb-sync fields` | Each stream's `fields:` in the config. A path without a rule passes unless its name looks like personal data (the same rules as unreviewed fields); `keep` lets a field through even when its name looks personal. `hash` rules need `hashKey`. The id follows the doctrine too (below). |
+| Nested objects | Flattened into `parent_child` properties | Child records: a nested object, and each object of an array, becomes a record labelled with its key in UPPER_SNAKE_CASE (`contact` → `CONTACT`), linked from its parent with the engine's default relationship type. Arrays of plain values stay properties. |
+| Writes | Batches to the connection | `ingest` requests with `mergeBy: [external_id]` and `mergeStrategy: rewrite`: a record holds exactly what the source holds now, and a re-run updates instead of duplicating. At most 500 documents and about 4 MiB per request. |
+| Relations | Linked by RushDB | After every stream is written, one `linkRecords` per relation joins the reference field to the target's `external_id`. Existing edges are skipped. A field holding an array of references links to each of them. |
+| Checkpoints | Kept in RushDB | None: every cycle reads each stream in full. |
+| `deleted:` | Soft deletes become deletions | Not supported; the config is refused. |
+| Commands | all | `check`, `dry-run`, `once`, `run`. `fields` isn't used: check the doctrine's effect with `dry-run`. |
+
+A failed request stops the run with the engine's error (`write_conflict` and other retryable errors are retried first).
+
+### Record ids
+
+Every record carries an `external_id`, so a reader can join back to the source. The engine merges records by label and `external_id`, so a root id only has to be unique within its label:
+
+- a root record: the source id. ObjectId → 24-character lowercase hex, string → itself, int32 / int64 → decimal, UUID → canonical hyphenated form. A compound `_id` (a document) → its fields in order as compact JSON with typed values: `{"id":{"$numberLong":"1"},"region":"eu"}`. Any other type (a double with a fraction, a date, a boolean, Decimal128, other binary data) is refused: the run stops with an error naming the field and the type. References in relation fields are encoded the same way;
+- a child record: the root's label, the root's id and the path to the child, each part percent-encoded, array positions written `#<index>`, joined with `/`. `contact` of client `65f0…` is `CLIENT/65f0…/contact`, the second element of its `addresses` is `CLIENT/65f0…/addresses/#1`. A key that holds a dot (`{"a.b": …}`) and the nesting it spells (`{a: {b: …}}`) get different ids, and so do the children of two labels whose records share an id.
+
+The id leaves the host as `external_id`, so it follows the doctrine: with `fields: { email: hash }` on a stream keyed by `email`, `external_id` is the keyed hash of the id, and children's ids are built from that hash. `drop` on the id is refused, and so is an id whose name looks like personal data without a rule. A relation field must be hashed exactly when its target's id is, so the link still joins; a relation field whose name looks like personal data needs a rule too, rather than being dropped and linking nothing.
+
+Ids and references are hashed exactly as they are, so `aB3x` and `Ab3X` stay two records. Other hashed fields (`contact.email: hash`) are trimmed and lowercased first, so the same address hashes the same however it was typed.
+
+The golden vectors in `test/vectors/key-encoding.json` pin this encoding; tools that join to these records can test against the same file.
+
+Array children are identified by their position: when the order of an array changes, the children are rewritten in place (the record at `#0` takes the new first element). When an array shrinks, the children past its new end stay in the engine; removing them is not part of this target yet.
+
+On large labels, declare an ordered index on `external_id` (the engine's `index.create`): the merge looks records up by it.
+
 ## Read-only users
 
 PostgreSQL:

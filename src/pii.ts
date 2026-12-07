@@ -187,6 +187,12 @@ export function hashPiiValue(value: unknown, key: string): string | null {
   return createHmac('sha256', key).update(text).digest('hex')
 }
 
+/** What `auto` mode does with a field nobody reviewed: drop it when its name looks like personal data (free text passes). */
+export function autoExcludes(name: string): boolean {
+  const finding = detectPii(name)
+  return Boolean(finding && finding.kind !== 'free_text' && finding.confidence >= 0.7)
+}
+
 export type PolicyResult = {
   properties: Record<string, unknown>
   /** Fields the policy held back because nobody reviewed them (allowlist mode). */
@@ -237,8 +243,7 @@ export function applyFieldPolicy(
       }
       continue
     }
-    const finding = detectPii(key)
-    if (finding && finding.kind !== 'free_text' && finding.confidence >= 0.7) {
+    if (autoExcludes(key)) {
       dropped.push(key)
       continue
     }
