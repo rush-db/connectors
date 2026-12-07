@@ -78,6 +78,17 @@ Each page is a keyset query: rows after the last `(cursor, id)` seen, ordered by
 - Index the cursor and id columns (`(updated_at, id)`) on large tables.
 - Hard deletes are not visible to a polling reader: use a soft-delete column, or re-read without a cursor.
 
+### Ids that read as datetimes
+
+An id, and a reference in a relation field, is sent as the source holds it: a string stays that string (the [key encoding](#record-ids) both targets follow). Other values that look like a datetime without a zone (`2024-01-02 03:04:05`, the text form ClickHouse and MySQL use) are still sent as UTC (`2024-01-02T03:04:05Z`).
+
+Before rushdb-sync 0.4, ids and references in that form were rewritten the same way. Records synced before keep the old id, so after the upgrade a row whose id has that form is written as a new record next to the old one, and its links go to the new one. rushdb-sync logs this once per stream, with both forms of the first id it meets. To clean up a stream that logs it:
+
+1. Run a full sync of the stream from RushDB, so every row is written under its new id.
+2. Delete that label's records whose `external_id` has the old form (`YYYY-MM-DDTHH:MM:SSZ`, or with a fraction) and whose `synced_at` is before that run started. Their relationships go with them.
+
+Streams whose ids and references never have that form are not affected.
+
 ## Engine target: a standalone RushDB engine
 
 By default rushdb-sync reports to RushDB, which holds each connection's settings, field review and checkpoints. With `target: engine` it writes straight to a RushDB engine over Protocol v1 instead, with nothing in between: useful when you run the engine on its own (`rushdb/rushdb` image) on your network.
@@ -126,6 +137,21 @@ What changes against the default target:
 
 A failed request stops the run with the engine's error (`write_conflict` and other retryable errors are retried first).
 
+### Property names
+
+Source field names are not kept as they are: each becomes a snake_case ASCII property name, the convention every connector uses. Query RushDB with these names, not the source's:
+
+- camelCase splits at each lowercase letter or digit followed by a capital: `clientId` → `client_id`, `createdAt` → `created_at`, `accountNumber` → `account_number`, `accountID` → `account_id`, `userIDs` → `user_ids`, `address2Line` → `address2_line`. A run of capitals is not split: `HTTPServer` → `httpserver`, `IBAN` → `iban`.
+- Every other run of characters outside `A-Z`, `a-z` and `0-9` becomes one `_`, and leading or trailing `_` go: `Close Date` → `close_date`, `kebab-case` → `kebab_case`, `a.b` → `a_b`, `__v` → `v`. Non-ASCII letters count as such characters: `größe` → `gr_e`, and a name with no ASCII letter or digit becomes `value`.
+- A name that starts with a digit gets `f_` in front: `2fa` → `f_2fa`.
+- Names that become the same property collide: one record keeps one of the values (`accountID` and `account_id`, `a.b` and `a_b`, two non-ASCII-only names). Nested objects under keys that convert to one label (`contact` and `Contact`) are not merged: both stay separate child records of that label (`CONTACT`), with ids built from the source names (`CLIENT/…/contact`, `CLIENT/…/Contact`). Rename such fields before they are read: aliases in a SQL `query`, or a MongoDB view as the collection.
+
+A relation field stays a property too, under its converted name, holding the reference as the key encoding writes it: `clientId` → `client_id: "65f0…"`. The relationship is linked from it.
+
+A nested object becomes a child record whose label is its key, converted and upper-cased, and whose properties are converted the same way: `{ portfolioSettings: { rebalanceDay: 3, targetMix: { equityPct: 60 } } }` gives a `PORTFOLIO_SETTINGS` record with `rebalance_day: 3`, linked to a `TARGET_MIX` record with `equity_pct: 60`. Each element of an array of objects becomes a child record of that label. Field rules (`fields:`) and child ids use the source names (`contact.email`, `CLIENT/…/contact`), not the converted ones.
+
+The `names` section of `test/vectors/key-encoding.json` pins these conversions.
+
 ### Record ids
 
 Every record carries an `external_id`, so a reader can join back to the source. The engine merges records by label and `external_id`, so a root id only has to be unique within its label:
@@ -139,7 +165,11 @@ Ids and references are hashed exactly as they are, so `aB3x` and `Ab3X` stay two
 
 The golden vectors in `test/vectors/key-encoding.json` pin this encoding; tools that join to these records can test against the same file.
 
-Array children are identified by their position: when the order of an array changes, the children are rewritten in place (the record at `#0` takes the new first element). When an array shrinks, the children past its new end stay in the engine; removing them is not part of this target yet.
+Array children are identified by their position: when the order of an array changes, the children are rewritten in place (the record at `#0` takes the new first element).
+
+Children a document no longer holds are removed: after a page of documents is ingested, the records whose ids start with one of those roots' child prefix (`CLIENT/65f0…/`) and are not in the page are deleted, with their relationships and their own children. That covers an array that shrank and a nested object that went away. Only children of the roots in that page are touched, and only records of the labels the stream's nested records have (the labels nested ingest put below the stream's label, from the engine's schema): a record of any other label stays, whatever its id. Nothing is deleted for a page whose ingest needed a retried request or did not write every record: those children go on a later run. A row without an id is skipped with a warning and does not hold back the rest of its page. A root id that begins like a child id (`CLIENT/…/` for a stream labelled `CLIENT`) is refused, so the cleanup can never take a root for a child. A root that disappears from the source keeps its record and children: the engine target does not remove roots.
+
+The engine types string values that read as dates, times or datetimes (`2024-05-01`, `10:30`, `…T10:30:00Z`), `external_id` included, and treats ids that name the same instant or time as one: `2024-05-01T00:00:00Z` and `2024-05-01T00:00:00.000Z`, or `10:30` and `10:30:00`, become one record, and such an id reads back in the engine's form (`10:30:00`). rushdb-sync sends these ids as they are; until the engine keeps `external_id` as text, string ids of that kind that differ only in how they write the same value are merged.
 
 On large labels, declare an ordered index on `external_id` (the engine's `index.create`): the merge looks records up by it.
 

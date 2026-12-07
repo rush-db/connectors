@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import { Decimal128, ObjectId } from 'mongodb'
 
-import { EngineApiError, EngineClient, engineDocument, hashKey, ingestChunks, parseAgentConfig, RushDBAgent } from '../src/agent'
+import { EngineApiError, EngineClient, engineDocument, hashKey, ingestChunks, parseAgentConfig, removeStaleChildren, RushDBAgent } from '../src/agent'
 import { hashPiiValue } from '../src/pii'
 import { createMockFetch, noSleep } from '../src/testing'
 
@@ -66,8 +66,43 @@ function memoryDriver(tables: Record<string, Row[]>): SourceDriver {
   }
 }
 
-function setup(options: { fail?: (operation: any) => { status: number; body: unknown } | undefined } = {}) {
+type Stored = { id: string; label: string; properties: Record<string, unknown> }
+
+/** The engine's records as the fake keeps them: merged by label and external_id, children as their own records. */
+function ingestInto(store: Map<string, Stored>, label: string, document: Record<string, unknown>, edges = new Set<string>()): number {
+  const properties: Record<string, unknown> = {}
+  let count = 1
+  for (const [key, value] of Object.entries(document)) {
+    const children = Array.isArray(value) && value.some((item) => item && typeof item === 'object') ? value : value && typeof value === 'object' && !Array.isArray(value) ? [value] : undefined
+    if (children) {
+      edges.add(`${label}\u0000${key}`)
+      children.forEach((child) => (count += ingestInto(store, key, child as Record<string, unknown>, edges)))
+    } else {
+      properties[key] = value
+    }
+  }
+  const key = `${label}\u0000${String(document.external_id)}`
+  store.set(key, { id: store.get(key)?.id ?? `r${store.size}`, label, properties })
+  return count
+}
+
+function matches(record: Stored, predicate: any): boolean {
+  if (predicate.$or) {
+    return predicate.$or.some((part: any) => matches(record, part))
+  }
+  const id = String(record.properties.external_id)
+  const condition = predicate.external_id
+  // As the engine: `$startsWith` ignores case, `$in` is exact.
+  return condition.$startsWith !== undefined ? id.toLowerCase().startsWith(condition.$startsWith.toLowerCase()) : condition.$in.includes(id)
+}
+
+function setup(
+  options: { fail?: (operation: any) => { status: number; body: unknown } | undefined; tables?: Record<string, Row[]>; count?: (count: number) => number } = {}
+) {
   const requests: any[] = []
+  const store = new Map<string, Stored>()
+  // Parent → child label shapes, as the schema catalog reports them.
+  const edges = new Set<string>()
   const fetch = createMockFetch([
     {
       method: 'POST',
@@ -79,22 +114,36 @@ function setup(options: { fail?: (operation: any) => { status: number; body: unk
         if (failure) {
           return failure
         }
-        return {
-          body: {
-            protocolVersion: 1,
-            response:
-              operation.kind === 'ingest' ? { kind: 'ingested', count: operation.ingest.documents.length, relationships: 0, records: [] }
-              : { kind: 'linked', created: 2, skippedExisting: 0 }
-          }
+        const select = (query: any) => [...store.values()].filter((record) => (!query.labels || query.labels.includes(record.label)) && matches(record, query.predicate))
+        let response: unknown
+        if (operation.kind === 'ingest') {
+          const count = operation.ingest.documents.reduce((sum: number, document: any) => sum + ingestInto(store, operation.ingest.label, document, edges), 0)
+          response = { kind: 'ingested', count: options.count?.(count) ?? count, relationships: 0, records: [] }
+        } else if (operation.kind === 'describe' && operation.describe.kind === 'schema') {
+          const relationships = [...edges].map((edge) => edge.split('\u0000')).map(([sourceLabel, targetLabel]) => ({ sourceLabel, targetLabel, type: '__RUSHDB__RELATION__DEFAULT__', count: 1 }))
+          response = { kind: 'schema', schema: { labels: [], properties: [], relationships } }
+        } else if (operation.kind === 'query') {
+          const { offset = 0, limit = Infinity } = operation.query.query
+          const found = select(operation.query.query)
+          response = { kind: 'records', records: found.slice(offset, offset + limit), total: found.length }
+        } else if (operation.mutation.kind === 'deleteRecords') {
+          const found = select(operation.mutation.query)
+          found.forEach((record) => store.delete(`${record.label}\u0000${String(record.properties.external_id)}`))
+          response = { kind: 'mutation', affected: found.length }
+        } else {
+          response = { kind: 'linked', created: 2, skippedExisting: 0 }
         }
+        return { body: { protocolVersion: 1, response } }
       }
     }
   ])
   const config = parseAgentConfig(CONFIG, env)
   const target = config.rushdb as Extract<typeof config.rushdb, { target: 'engine' }>
   const engine = new EngineClient(target.url, target.token, target.tenant, { fetch, sleep: noSleep })
-  const agent = new RushDBAgent({ engine, config, driverFor: () => memoryDriver({ clients, accounts }), log: () => undefined })
-  return { agent, requests, fetch, config }
+  const logs: string[] = []
+  const agent = new RushDBAgent({ engine, config, driverFor: () => memoryDriver(options.tables ?? { clients, accounts }), log: (message) => logs.push(message) })
+  const ids = (label: string) => [...store.values()].filter((record) => record.label === label).map((record) => record.properties.external_id).sort()
+  return { agent, requests, fetch, config, store, ids, logs, engine }
 }
 
 describe('engine target config', () => {
@@ -211,6 +260,9 @@ describe('engine cycle', () => {
   it('sends the same requests on a second run, so a re-run updates instead of duplicating', async () => {
     const { agent, requests } = setup()
     await agent.connect()
+    // The first run reads an empty schema; from the second on, every run is the same.
+    await agent.cycle()
+    requests.splice(0)
     await agent.cycle()
     const first = JSON.stringify(requests.splice(0))
     await agent.cycle()
@@ -248,6 +300,138 @@ describe('engine cycle', () => {
     const { agent } = setup()
     await agent.connect()
     await expect(agent.reportFields()).rejects.toThrow(/platform target/)
+  })
+})
+
+describe('stale nested children', () => {
+  const client = (id: string, extra: Row = {}): Row => ({ _id: id, name: `Client ${id}`, ...extra })
+
+  it('removes the children a re-synced root no longer holds: past the end of a shrunk array, a nested object gone, and their own children', async () => {
+    const tables = {
+      clients: [
+        client('c1', { contact: { city: 'Springfield', geo: { zone: 'n' } }, holdings: [{ symbol: 'AAA' }, { symbol: 'BBB' }, { symbol: 'CCC' }] }),
+        client('c2', { contact: { city: 'Shelbyville' }, holdings: [{ symbol: 'AAA' }] })
+      ],
+      accounts: []
+    }
+    const { agent, ids } = setup({ tables })
+    await agent.connect()
+    await agent.cycle()
+    expect(ids('HOLDINGS')).toEqual(['CLIENT/c1/holdings/#0', 'CLIENT/c1/holdings/#1', 'CLIENT/c1/holdings/#2', 'CLIENT/c2/holdings/#0'])
+    expect(ids('GEO')).toEqual(['CLIENT/c1/contact/geo'])
+    tables.clients[0] = client('c1', { holdings: [{ symbol: 'AAA' }] })
+    const report = await agent.cycle()
+    expect(report.status).toBe('completed')
+    expect(ids('HOLDINGS')).toEqual(['CLIENT/c1/holdings/#0', 'CLIENT/c2/holdings/#0'])
+    // Another root's children stay.
+    expect(ids('CONTACT')).toEqual(['CLIENT/c2/contact'])
+    expect(ids('GEO')).toEqual([])
+    expect(ids('CLIENT')).toEqual(['c1', 'c2'])
+  })
+
+  it('never touches the children of another root, even one whose id differs only in case or extends this one', async () => {
+    const tables = {
+      clients: [client('C1', { holdings: [{ symbol: 'A' }, { symbol: 'B' }] }), client('c1', { holdings: [{ symbol: 'A' }, { symbol: 'B' }] }), client('c10', { holdings: [{ symbol: 'A' }, { symbol: 'B' }] })],
+      accounts: []
+    }
+    const { agent, ids } = setup({ tables })
+    await agent.connect()
+    await agent.cycle()
+    tables.clients[1] = client('c1', { holdings: [] })
+    await agent.cycle()
+    expect(ids('HOLDINGS')).toEqual(['CLIENT/C1/holdings/#0', 'CLIENT/C1/holdings/#1', 'CLIENT/c10/holdings/#0', 'CLIENT/c10/holdings/#1'])
+  })
+
+  it('keeps old children when the ingest was not complete: fewer records than sent, or a retried request', async () => {
+    for (const variant of ['count', 'retry'] as const) {
+      const tables = { clients: [client('c1', { holdings: [{ symbol: 'A' }, { symbol: 'B' }] })], accounts: [] as Row[] }
+      let second = false
+      let conflicts = 1
+      const { agent, ids, logs } = setup({
+        tables,
+        count: (count) => (variant === 'count' && second ? count - 1 : count),
+        fail: (operation) =>
+          variant === 'retry' && second && operation.kind === 'ingest' && conflicts-- > 0 ?
+            { status: 409, body: { protocolVersion: 1, error: { code: 'write_conflict', message: 'retry', retryable: true } } }
+          : undefined
+      })
+      await agent.connect()
+      await agent.cycle()
+      second = true
+      tables.clients = [client('c1', { holdings: [{ symbol: 'A' }] })]
+      expect((await agent.cycle()).status).toBe('completed')
+      expect([variant, ids('HOLDINGS')]).toEqual([variant, ['CLIENT/c1/holdings/#0', 'CLIENT/c1/holdings/#1']])
+      expect(logs.some((line) => line.includes('kept the old nested records'))).toBe(true)
+    }
+  })
+
+  it('cleans up the other rows of a page that has a row without an id, which has no children to keep', async () => {
+    const tables = { clients: [client('c1', { holdings: [{ symbol: 'A' }, { symbol: 'B' }] })] as Row[], accounts: [] as Row[] }
+    const { agent, ids, logs } = setup({ tables })
+    await agent.connect()
+    await agent.cycle()
+    tables.clients = [client('c1', { holdings: [{ symbol: 'A' }] }), { name: 'no id' }]
+    expect((await agent.cycle()).status).toBe('completed')
+    expect(ids('HOLDINGS')).toEqual(['CLIENT/c1/holdings/#0'])
+    expect(logs).toContain('wealth.clients: A row without id')
+  })
+
+  it("never deletes another writer's record, whatever its id, nor a label the stream's documents do not produce", async () => {
+    const tables = { clients: [client('c1', { holdings: [{ symbol: 'A' }] })], accounts: [] as Row[] }
+    const { agent, ids, store } = setup({ tables })
+    await agent.connect()
+    await agent.cycle()
+    for (const [label, id] of [['OTHER', 'CLIENT/c1/note'], ['OTHER', 'CLIENT/c1/holdings/#5']]) {
+      store.set(`${label}\u0000${id}`, { id, label, properties: { external_id: id } })
+    }
+    tables.clients = [client('c1', { holdings: [] })]
+    await agent.cycle()
+    expect(ids('HOLDINGS')).toEqual([])
+    expect(ids('OTHER')).toEqual(['CLIENT/c1/holdings/#5', 'CLIENT/c1/note'])
+  })
+
+  it('matches a root by its exact id: the children of a root that differs only in case, in another page, stay', async () => {
+    // batchSize 2: C1 and b1 in one page, c1 alone in the next.
+    const holdings = [{ symbol: 'A' }, { symbol: 'B' }]
+    const tables = { clients: [client('C1', { holdings }), client('b1', { holdings }), client('c1', { holdings })], accounts: [] as Row[] }
+    const { agent, ids } = setup({ tables })
+    await agent.connect()
+    await agent.cycle()
+    tables.clients[2] = client('c1', { holdings: [] })
+    await agent.cycle()
+    expect(ids('HOLDINGS')).toEqual(['CLIENT/C1/holdings/#0', 'CLIENT/C1/holdings/#1', 'CLIENT/b1/holdings/#0', 'CLIENT/b1/holdings/#1'])
+  })
+
+  it('refuses a root id that reads as the id of a nested record, so the cleanup never takes a root for a child', async () => {
+    const { agent, requests } = setup({ tables: { clients: [], accounts: [{ _id: 'CLIENT/c1/holdings/#0', clientId: 'c1' }] } })
+    await agent.connect()
+    await expect(agent.cycle()).rejects.toThrow('wealth.accounts: the id "CLIENT/c1/holdings/#0" reads as the id of a nested record of CLIENT')
+    expect(requests.some((request) => request.operation.kind === 'ingest' && request.operation.ingest.label === 'ACCOUNT')).toBe(false)
+  })
+
+  it('splits the lookup and the delete so large pages stay within request limits', async () => {
+    const { engine, store, requests } = setup()
+    const roots = Array.from({ length: 250 }, (_, index) => `r${index}`)
+    for (const root of roots) {
+      for (let position = 0; position < 12; position++) {
+        const id = `CLIENT/${root}/holdings/#${position}`
+        store.set(`HOLDINGS\u0000${id}`, { id, label: 'HOLDINGS', properties: { external_id: id } })
+      }
+    }
+    const documents = roots.map((root) => ({ external_id: root, HOLDINGS: [{ external_id: `CLIENT/${root}/holdings/#0` }] }))
+    expect(await removeStaleChildren(engine, 'CLIENT', documents, new Set(['HOLDINGS']))).toBe(2750)
+    expect(store.size).toBe(250)
+    const lookups = requests.filter((request) => request.operation.kind === 'query')
+    // 100 roots of 12 children are two pages of 1000.
+    expect(lookups.map((request) => [request.operation.query.query.predicate.$or.length, request.operation.query.query.offset])).toEqual([
+      [100, 0],
+      [100, 1000],
+      [100, 0],
+      [100, 1000],
+      [50, 0]
+    ])
+    const deletes = requests.filter((request) => request.operation.kind === 'mutate')
+    expect(deletes.map((request) => request.operation.mutation.query.predicate.external_id.$in.length)).toEqual([500, 500, 500, 500, 500, 250])
   })
 })
 

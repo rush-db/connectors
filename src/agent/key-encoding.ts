@@ -152,6 +152,15 @@ export function childKey(rootLabel: string, rootKey: string, path: KeyPathSegmen
   return [encodePart(rootLabel), encodePart(rootKey), ...path.map((segment) => (typeof segment === 'number' ? `#${segment}` : encodePart(segment)))].join('/')
 }
 
+/**
+ * The start every child id of a root shares: its label and id, then `/`.
+ * Percent-encoding keeps `/` out of both parts, so the children of `abc`
+ * never share it with those of `abc/x` or `abcd`.
+ */
+export function childPrefix(rootLabel: string, rootKey: string): string {
+  return `${childKey(rootLabel, rootKey, [])}/`
+}
+
 /** A hashed id: the keyed SHA-256 (hex) of the encoded id, exactly as it is. */
 export function hashKey(key: string, secret: string): string {
   return createHmac('sha256', secret).update(key).digest('hex')

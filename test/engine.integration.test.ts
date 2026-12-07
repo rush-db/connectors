@@ -91,6 +91,30 @@ sources:
       query: { kind: 'records', query: { labels: ['CONTACT'], limit: 100 } }
     })
     expect(JSON.stringify(contact.records)).not.toContain('example.test')
+  })
+
+  it('removes the nested records a re-synced document no longer holds, and only those', async () => {
+    // Another writer's record whose id reads like a child of c000's.
+    await engine.ingest('OTHER', [{ external_id: 'CLIENT/c000/note', text: 'kept' }], { mergeBy: ['external_id'] })
+    // Even clients keep one holding, odd ones lose their contact.
+    for (const [index, client] of clients.entries()) {
+      clients[index] = index % 2 ? { ...client, contact: undefined } : { ...client, holdings: [{ symbol: 'AAA', qty: index }] }
+    }
+    await agent.cycle()
+    expect(await total('CLIENT')).toBe(30)
+    expect(await total('CONTACT')).toBe(15)
+    expect(await total('HOLDINGS')).toBe(45)
+    const holdings = await engine.records({ labels: ['HOLDINGS'], predicate: { external_id: { $startsWith: 'CLIENT/c000/' } } })
+    expect(holdings.records.map((record) => record.properties.external_id)).toEqual(['CLIENT/c000/holdings/#0'])
+    expect(await total('OTHER')).toBe(1)
+    // The links of the remaining records are intact.
+    const link = await engine.link({
+      relationType: 'HOLDS',
+      source: { label: 'ACCOUNT', property: 'client_id' },
+      target: { label: 'CLIENT', property: 'external_id' },
+      direction: 'in'
+    })
+    expect(link).toMatchObject({ created: 0, skippedExisting: 30 })
     await agent.close()
   })
 })
