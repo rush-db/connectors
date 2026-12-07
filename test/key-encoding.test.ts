@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { BSON } from 'mongodb'
 import { describe, expect, it } from 'vitest'
 
-import { childKey, encodeKey, engineDocument, KeyEncodingError } from '../src/agent'
+import { childKey, encodeKey, engineDocument, hashKey, KeyEncodingError } from '../src/agent'
 
 import type { AgentSourceConfig, AgentStreamConfig } from '../src/agent'
 
@@ -11,6 +11,7 @@ const vectors = JSON.parse(readFileSync('test/vectors/key-encoding.json', 'utf8'
   version: number
   roots: Array<{ name: string; _id: unknown; externalId?: string; refused?: string }>
   children: Array<{ name: string; rootLabel: string; rootKey: string; path: Array<string | number>; externalId: string }>
+  hashed: Array<{ name: string; hashKey: string; rootKey: string; externalId: string }>
 }
 
 /** A root id as each reader meets it: canonical Extended JSON and a driver read (BSON, with and without bigint). Relaxed Extended JSON is lossy above 2^53, so it is not one. */
@@ -55,8 +56,15 @@ describe('key encoding golden vectors', () => {
     })
   }
 
+  for (const vector of vectors.hashed) {
+    it(`hashed: ${vector.name}`, () => {
+      expect(hashKey(vector.rootKey, vector.hashKey)).toBe(vector.externalId)
+    })
+  }
+
   it('never gives two vectors the same id (a dotted key and its nesting, two labels, two compound ids)', () => {
     expect(new Set(vectors.children.map((vector) => vector.externalId)).size).toBe(vectors.children.length)
+    expect(new Set(vectors.hashed.map((vector) => vector.externalId)).size).toBe(vectors.hashed.length)
     const roots = vectors.roots.filter((vector) => vector.externalId !== undefined && !vector.name.startsWith('UUID as') && !vector.name.startsWith('ObjectId is'))
     expect(new Set(roots.map((vector) => vector.externalId)).size).toBe(roots.length)
   })

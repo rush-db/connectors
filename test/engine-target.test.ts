@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import { Decimal128, ObjectId } from 'mongodb'
 
-import { EngineApiError, EngineClient, engineDocument, ingestChunks, parseAgentConfig, RushDBAgent } from '../src/agent'
+import { EngineApiError, EngineClient, engineDocument, hashKey, ingestChunks, parseAgentConfig, RushDBAgent } from '../src/agent'
 import { hashPiiValue } from '../src/pii'
 import { createMockFetch, noSleep } from '../src/testing'
 
@@ -292,7 +292,9 @@ describe('engine target ids', () => {
 
   it('refuses ids outside the key encoding, naming the field and the type', () => {
     const refused = (id: unknown) => () => engineDocument(source, clientStream, { _id: id, name: 'x' })
-    expect(refused(1.5)).toThrow('wealth.clients: the id _id holds a double value is outside the key encoding')
+    expect(refused(1.5)).toThrow(
+      'wealth.clients: the id _id holds a double value, which is outside the key encoding (ObjectId, string, int32/int64, UUID, or a document of these)'
+    )
     expect(refused(new Date(0))).toThrow(/the id _id holds a date value/)
     expect(refused(true)).toThrow(/the id _id holds a boolean value/)
     expect(refused(Decimal128.fromString('1.10'))).toThrow(/the id _id holds a Decimal128 value/)
@@ -330,6 +332,27 @@ describe('engine target doctrine of the id', () => {
     // A reference to it is hashed the same way, so the link still joins.
     const account = engineDocument(config.sources[0], accountStream, { _id: 'a1', clientId: 'avery@example.test' }, 'demo-hash-key-0123456789') as any
     expect(account.client_id).toBe(hashed)
+  })
+
+  it('hashes ids exactly, so ids that differ only in case stay two records, while hashed personal fields stay normalized', () => {
+    const config = parseAgentConfig(emailKeyed('hash').replace('        relations:', '        fields: { clientId: hash }\n        relations:'), env)
+    const [stream, accountStream] = config.sources[0].streams
+    const key = 'demo-hash-key-0123456789'
+    const id = (email: string) => (engineDocument(config.sources[0], stream, { email, name: 'x' }, key) as any).external_id
+    expect(id('aB3x@example.test')).not.toBe(id('Ab3X@example.test'))
+    expect(id('aB3x@example.test')).toBe(hashKey('aB3x@example.test', key))
+    expect((engineDocument(config.sources[0], accountStream, { _id: 'a1', clientId: 'aB3x@example.test' }, key) as any).client_id).toBe(id('aB3x@example.test'))
+    // contact.email is an ordinary hashed field: compared without case.
+    const email = (value: string) => (engineDocument(config.sources[0], stream, { email: 'k', contact: { email: value } }, key) as any).CONTACT.email
+    expect(email('Avery@Example.test ')).toBe(email('avery@example.test'))
+  })
+
+  it('refuses a relation field that looks personal and has no rule, instead of dropping it silently', () => {
+    const personal = CONFIG.replace('field: clientId', 'field: clientEmail')
+    expect(() => parseAgentConfig(personal, env)).toThrow(
+      'wealth.accounts: relation field clientEmail looks like personal data and would be dropped, so the link would match nothing; set fields: { clientEmail: hash } (or keep)'
+    )
+    expect(() => parseAgentConfig(personal.replace('        relations:', '        fields: { clientEmail: keep }\n        relations:'), env)).not.toThrow()
   })
 
   it('refuses drop on the id, a personal-looking id without a rule, and hash rules without a hashKey', () => {

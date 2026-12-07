@@ -1,3 +1,5 @@
+import { createHmac } from 'node:crypto'
+
 /*
  * The key encoding contract: how a source row's id becomes `external_id` in
  * RushDB. Readers that join back to the source (a MongoDB `_id` to its
@@ -18,6 +20,10 @@
  * Any other type (doubles with a fraction, dates, booleans, Decimal128,
  * other binary, arrays) is outside the contract and refused.
  *
+ * A hashed id is the keyed SHA-256 (hex) of the encoded id, exactly as it
+ * is: unlike hashed personal fields, nothing is trimmed or lowercased, so
+ * ids that differ only in case stay two records.
+ *
  * Nested child records have no id of their own: theirs is derived from the
  * root's label, the root's id and the path of keys and array positions that
  * leads to them. Every part is percent-encoded as UTF-8 (only A-Z, a-z,
@@ -33,7 +39,7 @@ export type KeyPathSegment = string | number
 /** A source id of a type the key encoding does not cover. */
 export class KeyEncodingError extends Error {
   constructor(readonly type: string) {
-    super(`a ${type} value is outside the key encoding (ObjectId, string, int32/int64, UUID, or a document of these)`)
+    super(`a ${type} value, which is outside the key encoding (ObjectId, string, int32/int64, UUID, or a document of these)`)
     this.name = 'KeyEncodingError'
   }
 }
@@ -144,4 +150,9 @@ const encodePart = (part: string) => encodeURIComponent(part).replace(/[!'()*.~]
 /** `external_id` of a nested child record: the root's label and id, and the path to the child. */
 export function childKey(rootLabel: string, rootKey: string, path: KeyPathSegment[]): string {
   return [encodePart(rootLabel), encodePart(rootKey), ...path.map((segment) => (typeof segment === 'number' ? `#${segment}` : encodePart(segment)))].join('/')
+}
+
+/** A hashed id: the keyed SHA-256 (hex) of the encoded id, exactly as it is. */
+export function hashKey(key: string, secret: string): string {
+  return createHmac('sha256', secret).update(key).digest('hex')
 }

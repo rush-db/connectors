@@ -1,5 +1,5 @@
 {
-  "description": "Key encoding contract of @rushdb/connectors: how a source id becomes external_id in RushDB (roots), and how nested child records derive theirs (children). Root ids are MongoDB Extended JSON v2 (canonical); a root with \"refused\" is outside the contract and is refused, the value naming the type the error reports. ObjectId: 24-char lowercase hex. String: itself. int32/int64: decimal (a double holding an integer reads the same). UUID: hyphenated lowercase. Document: its fields in order as compact JSON, values typed as {\"$oid\"}, {\"$uuid\"}, {\"$numberLong\"} (every integer width), strings and documents as they are. A child external_id is the root label, the root external_id and the path to the child, each part percent-encoded as UTF-8 (only A-Z, a-z, 0-9, - and _ are kept as is), array positions written as #<index>, joined with /.",
+  "description": "Key encoding contract of @rushdb/connectors: how a source id becomes external_id in RushDB (roots), and how nested child records derive theirs (children). Root ids are MongoDB Extended JSON v2 (canonical); a root with \"refused\" is outside the contract and is refused, the value naming the type the error reports. ObjectId: 24-char lowercase hex. String: itself. int32/int64: decimal (a double holding an integer reads the same). UUID: hyphenated lowercase. Document: its fields in order as compact JSON, values typed as {\"$oid\"}, {\"$uuid\"}, {\"$numberLong\"} (every integer width), strings and documents as they are. A child external_id is the root label, the root external_id and the path to the child, each part percent-encoded as UTF-8 (only A-Z, a-z, 0-9, - and _ are kept as is), array positions written as #<index>, joined with /. A hashed id (fields: {<id>: hash}) is the HMAC-SHA256 (hex) of the root external_id with the hash key, taken exactly as it is (no trimming or lowercasing), so ids differing only in case stay distinct.",
   "version": 1,
   "roots": [
     {
@@ -341,6 +341,26 @@
         "contact"
       ],
       "externalId": "CLIENT/%7B%22id%22%3A%7B%22%24numberLong%22%3A%221%22%7D%2C%22region%22%3A%22eu%22%7D/contact"
+    }
+  ],
+  "hashed": [
+    {
+      "name": "hashed id",
+      "hashKey": "demo-hash-key-0123456789",
+      "rootKey": "aB3x",
+      "externalId": "b9db1407ce484a31214de186f3fb119c002f06ad9c8fa203643e34f363291cd4"
+    },
+    {
+      "name": "hashed id differing only in case",
+      "hashKey": "demo-hash-key-0123456789",
+      "rootKey": "Ab3X",
+      "externalId": "4ab131a9b839db55eb79868693f1e39aea121ec889b111e812738b07c7aed3cb"
+    },
+    {
+      "name": "hashed id with surrounding spaces is not trimmed",
+      "hashKey": "demo-hash-key-0123456789",
+      "rootKey": " aB3x ",
+      "externalId": "ca0a99dad14bac19a3a6ecad1259aed3d05530520c382c955ab695be10a9802c"
     }
   ]
 }

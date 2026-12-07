@@ -1,7 +1,7 @@
 export { RushDBAgent, AGENT_VERSION, normalizeValue, streamSpecOf, ingestChunks, type CycleReport } from './agent'
 export { EngineClient, EngineApiError, type IngestOptions, type LinkCommand } from './engine-client'
 export { engineDocument } from './engine-document'
-export { encodeKey, childKey, KeyEncodingError, type KeyPathSegment } from './key-encoding'
+export { encodeKey, childKey, hashKey, KeyEncodingError, type KeyPathSegment } from './key-encoding'
 export { AgentClient, AgentApiError, AGENT_TOKEN_HEADER, type AgentDescription, type RemoteStream } from './client'
 export { parseAgentConfig, loadAgentConfig, interpolateEnv, streamId, SAMPLE_CONFIG, type AgentConfig, type EngineTargetConfig, type AgentSourceConfig, type AgentStreamConfig } from './config'
 export { pageQuery, sampleQuery, quoteIdentifier } from './drivers/sql'

@@ -1,7 +1,7 @@
 import { autoExcludes, hashPiiValue } from '../pii'
 import { propertyName } from '../runtime/mapper'
 import { idColumnOf, streamId } from './config'
-import { childKey, encodeKey, KeyEncodingError, type KeyPathSegment } from './key-encoding'
+import { childKey, encodeKey, hashKey as hashExactKey, KeyEncodingError, type KeyPathSegment } from './key-encoding'
 import { normalizeValue } from './normalize'
 
 import type { AgentSourceConfig, AgentStreamConfig } from './config'
@@ -18,8 +18,8 @@ import type { Row } from './drivers'
  * label and id and its path (key-encoding.ts), so a merge by `external_id`
  * matches children too and a re-run updates instead of duplicating. Array
  * children are identified by position. The id follows its own rule: `hash`
- * makes `external_id` the keyed hash of the encoded id (the config refuses
- * `drop` on it).
+ * makes `external_id` the keyed hash of the encoded id, taken exactly (the
+ * config refuses `drop` on it); references are hashed the same way.
  *
  * The stream's `fields` doctrine applies by source path (`kyc.ssn`): `drop`
  * removes the value (a whole subtree for an object), `hash` keeps a keyed
@@ -64,7 +64,8 @@ export function engineDocument(
     if (!hashKey) {
       throw new Error(`${streamId(source, stream)}: the ${role} ${field} is to be hashed, but there is no hashKey`)
     }
-    return hashPiiValue(key, hashKey)
+    // Exactly: ids that differ only in case are different records.
+    return hashExactKey(key, hashKey)
   }
   const rootKey = sentKey(row[idColumn], 'id', idColumn)
   if (rootKey === undefined || rootKey === null) {

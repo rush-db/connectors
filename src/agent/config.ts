@@ -201,6 +201,11 @@ function checkEngineDoctrine(sources: AgentSourceConfig[], hasHashKey: boolean) 
       throw new Error(`${id}: the id ${idColumn} looks like personal data and is sent as external_id; set fields: { ${idColumn}: hash } (or keep)`)
     }
     for (const relation of stream.relations ?? []) {
+      if (!rules[relation.field] && autoExcludes(relation.field)) {
+        throw new Error(
+          `${id}: relation field ${relation.field} looks like personal data and would be dropped, so the link would match nothing; set fields: { ${relation.field}: hash } (or keep)`
+        )
+      }
       const target = streams.get(relation.target)!
       const targetHashed = (target.stream.fields ?? {})[idColumnOf(target.source, target.stream)] === 'hash'
       if (targetHashed !== (rules[relation.field] === 'hash')) {
