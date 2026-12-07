@@ -2,8 +2,25 @@ import type { AgentSourceConfig, AgentStreamConfig } from '../config'
 
 export type Row = Record<string, unknown>
 
-/** Where a stream's last page ended: the cursor value and the id of its last row. */
-export type Position = { cursor?: unknown; id?: unknown }
+/**
+ * Where a stream's last page ended: the cursor value and the id of its last
+ * row. Positions are stored as JSON, so values JSON cannot keep (a MongoDB
+ * ObjectId or UUID, a date) carry their type, and the driver restores it:
+ * MongoDB compares values of one type only, so `{_id: {$gt: "<hex>"}}`
+ * never matches an ObjectId.
+ */
+export type Position = { cursor?: unknown; id?: unknown; cursorType?: PositionType; idType?: PositionType }
+
+export type PositionType = 'date' | 'objectId' | 'uuid'
+
+/** The type a position must remember for this value, if JSON loses it. */
+export function positionType(value: unknown): PositionType | undefined {
+  if (value instanceof Date) {
+    return 'date'
+  }
+  const ctor = value && typeof value === 'object' ? (value as object).constructor?.name : undefined
+  return ctor === 'ObjectId' ? 'objectId' : ctor === 'UUID' ? 'uuid' : undefined
+}
 
 export interface SourceDriver {
   /** Connects and returns a version string (for `check` and heartbeats). */

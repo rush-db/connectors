@@ -6,7 +6,7 @@ import { applyFieldPolicy, profileFields, type FieldPolicy } from '../pii'
 import { streamSpecSchema } from '../spec'
 import { AgentApiError, type AgentClient, type AgentDescription, type RemoteStream } from './client'
 import { streamId, type AgentConfig, type AgentSourceConfig, type AgentStreamConfig } from './config'
-import { createDriver, type Position, type Row, type SourceDriver } from './drivers'
+import { createDriver, positionType, type Position, type Row, type SourceDriver } from './drivers'
 
 import { AGENT_VERSION } from './version'
 
@@ -255,9 +255,14 @@ export class RushDBAgent {
         break
       }
       const last = rows[rows.length - 1]
+      const lastId = last[source.type === 'mongodb' && stream.id === 'id' ? '_id' : stream.id]
+      const idType = positionType(lastId)
+      const cursorType = stream.cursor ? positionType(last[stream.cursor]) : undefined
       const next: Position = {
-        id: normalizeValue(last[source.type === 'mongodb' && stream.id === 'id' ? '_id' : stream.id]),
-        ...(stream.cursor ? { cursor: last[stream.cursor] instanceof Date ? (last[stream.cursor] as Date).toISOString() : last[stream.cursor] } : {})
+        id: normalizeValue(lastId),
+        ...(idType ? { idType } : {}),
+        ...(stream.cursor ? { cursor: last[stream.cursor] instanceof Date ? (last[stream.cursor] as Date).toISOString() : last[stream.cursor] } : {}),
+        ...(cursorType ? { cursorType } : {})
       }
       const { records, errors } = this.prepare(source, stream, rows, remote.policy, hashKey)
       const done = rows.length < stream.batchSize

@@ -1,27 +1,36 @@
-import { importDriver, selectedColumns, type Position, type Row, type SourceDriver } from './driver'
+import { importDriver, selectedColumns, type Position, type PositionType, type Row, type SourceDriver } from './driver'
 
 import type { AgentSourceConfig, AgentStreamConfig } from '../config'
 
 /** MongoDB: keyset over (cursor, _id) with an index on them recommended. */
-export function mongodbDriver(source: AgentSourceConfig): SourceDriver {
+export function mongodbDriver(source: AgentSourceConfig, options: { load?: () => Promise<any> } = {}): SourceDriver {
+  let mongodb: any
   let client: any
   let db: any
+  // A position is JSON: give ObjectIds, UUIDs and dates their type back, or `$gt` matches nothing.
+  const restore = (value: unknown, type: PositionType | undefined) =>
+    value === undefined || value === null ? value
+    : type === 'objectId' ? new mongodb.ObjectId(String(value))
+    : type === 'uuid' ? new mongodb.UUID(String(value))
+    : type === 'date' ? new Date(String(value))
+    : value
   const projection = (stream: AgentStreamConfig) => {
     const columns = selectedColumns(stream)
     return columns ? Object.fromEntries(columns.map((column) => [column, 1])) : undefined
   }
   return {
     async connect() {
-      const mongodb = await importDriver<any>('mongodb')
-      const MongoClient = mongodb.MongoClient ?? mongodb.default?.MongoClient
-      client = new MongoClient(source.url, { readPreference: 'secondaryPreferred' })
+      mongodb = await (options.load ?? (() => importDriver<any>('mongodb')))()
+      mongodb = mongodb.MongoClient ? mongodb : (mongodb.default ?? mongodb)
+      client = new mongodb.MongoClient(source.url, { readPreference: 'secondaryPreferred' })
       await client.connect()
       db = client.db(source.database)
       const info = await db.admin().command({ buildInfo: 1 }).catch(() => ({}))
       return `mongodb ${info.version ?? ''}`.trim()
     },
-    async page(stream: AgentStreamConfig, after: Position, limit: number): Promise<Row[]> {
+    async page(stream: AgentStreamConfig, position: Position, limit: number): Promise<Row[]> {
       const id = stream.id === 'id' ? '_id' : stream.id
+      const after = { cursor: restore(position.cursor, position.cursorType), id: restore(position.id, position.idType) }
       const filter: Record<string, unknown>[] = [stream.filter ?? {}]
       let sort: Record<string, 1>
       if (stream.cursor) {
