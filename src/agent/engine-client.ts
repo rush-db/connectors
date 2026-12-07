@@ -30,7 +30,7 @@ export type LinkCommand = {
   direction?: 'out' | 'in'
 }
 
-export type MutationResult = { kind: 'mutation'; affected: number; skippedExisting?: number }
+export type LinkResult = { kind: 'linked'; created: number; skippedExisting: number }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -105,6 +105,6 @@ export class EngineClient {
 
   /** Link records of two labels whose join properties hold the same value; existing edges are skipped. */
   link(command: LinkCommand) {
-    return this.execute<MutationResult>({ kind: 'mutate', mutation: { kind: 'linkRecords', command } })
+    return this.execute<LinkResult>({ kind: 'mutate', mutation: { kind: 'linkRecords', command } })
   }
 }

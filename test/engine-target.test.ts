@@ -84,7 +84,7 @@ function setup(options: { fail?: (operation: any) => { status: number; body: unk
             protocolVersion: 1,
             response:
               operation.kind === 'ingest' ? { kind: 'ingested', count: operation.ingest.documents.length, relationships: 0, records: [] }
-              : { kind: 'mutation', affected: 2 }
+              : { kind: 'linked', created: 2, skippedExisting: 0 }
           }
         }
       }

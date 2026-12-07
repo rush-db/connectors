@@ -364,7 +364,7 @@ export class RushDBAgent {
               target: { label: labels.get(relation.target)!, property: 'external_id' },
               direction: relation.direction ?? 'out'
             })
-            this.audit({ event: 'link', stream: streamId(source, stream), type: relation.type, created: result.affected })
+            this.audit({ event: 'link', stream: streamId(source, stream), type: relation.type, created: result.created, existing: result.skippedExisting })
           }
         }
       }

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { EngineClient, parseAgentConfig, RushDBAgent } from '../src/agent'
 
@@ -10,8 +10,11 @@ import type { AgentStreamConfig, Position, Row, SourceDriver } from '../src/agen
  * Opt-in: runs against a real multitenant engine, in a throwaway tenant it
  * purges afterwards.
  *
- *   docker run -d --rm -p 127.0.0.1:3000:3000 -e RUSHDB_TOKEN=local-token rushdb/rushdb:3.0.17 --multitenant
- *   RUSHDB_ENGINE_URL=http://127.0.0.1:3000 RUSHDB_ENGINE_TOKEN=local-token pnpm vitest run test/engine.integration.test.ts
+ *   docker run -d --rm -p 127.0.0.1:3000:3000 -e RUSHDB_TOKEN="$TOKEN" rushdb/rushdb:3.0.17 --multitenant --pgwire-port 0
+ *   RUSHDB_ENGINE_URL=http://127.0.0.1:3000 RUSHDB_ENGINE_TOKEN="$TOKEN" pnpm vitest run test/engine.integration.test.ts
+ *
+ * The engine refuses its default token on a published port, and a multitenant
+ * pgwire listener without TLS; the test needs neither.
  */
 const url = process.env.RUSHDB_ENGINE_URL
 const token = process.env.RUSHDB_ENGINE_TOKEN ?? 'local-token'
@@ -35,9 +38,16 @@ const memoryDriver = (tables: Record<string, Row[]>): SourceDriver => ({
 })
 
 describe.skipIf(!url)('engine target against a running engine', () => {
-  const engine = new EngineClient(url ?? 'http://localhost', token, tenant)
-  const config = parseAgentConfig(
-    `
+  // Built inside the suite: without RUSHDB_ENGINE_URL nothing here runs, not even at collection.
+  let engine: EngineClient
+  let agent: RushDBAgent
+  const total = async (label: string) =>
+    (await engine.execute<{ total: number }>({ kind: 'query', query: { kind: 'records', query: { labels: [label], limit: 1 } } })).total
+
+  beforeAll(() => {
+    engine = new EngineClient(url!, token, tenant)
+    const config = parseAgentConfig(
+      `
 rushdb: { target: engine, url: ${url}, tenant: ${tenant}, token: ${token}, allowInsecure: true }
 sources:
   - name: wealth
@@ -50,14 +60,13 @@ sources:
         collection: accounts
         relations: [{ type: HOLDS, target: wealth.clients, field: clientId, direction: in }]
 `,
-    {}
-  )
-  const agent = new RushDBAgent({ engine, config, driverFor: () => memoryDriver({ clients, accounts }), log: () => undefined })
-  const total = async (label: string) =>
-    (await engine.execute<{ total: number }>({ kind: 'query', query: { kind: 'records', query: { labels: [label], limit: 1 } } })).total
+      {}
+    )
+    agent = new RushDBAgent({ engine, config, driverFor: () => memoryDriver({ clients, accounts }), log: () => undefined })
+  })
 
   afterAll(async () => {
-    await engine.execute({ kind: 'purgeTenant' }).catch(() => undefined)
+    await engine?.execute({ kind: 'purgeTenant' }).catch(() => undefined)
   })
 
   it('snapshots twice into the same records and relationships', async () => {
@@ -75,7 +84,7 @@ sources:
       target: { label: 'CLIENT', property: 'external_id' },
       direction: 'in'
     })
-    expect(link.affected).toBe(0)
+    expect(link).toMatchObject({ kind: 'linked', created: 0, skippedExisting: 30 })
     // The doctrine applied: the email looks personal and has no rule.
     const contact = await engine.execute<{ records: Array<Record<string, unknown>> }>({
       kind: 'query',

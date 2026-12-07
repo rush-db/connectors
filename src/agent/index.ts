@@ -1,5 +1,5 @@
 export { RushDBAgent, AGENT_VERSION, normalizeValue, streamSpecOf, ingestChunks, type CycleReport } from './agent'
-export { EngineClient, EngineApiError, type IngestOptions, type LinkCommand } from './engine-client'
+export { EngineClient, EngineApiError, type IngestOptions, type LinkCommand, type LinkResult } from './engine-client'
 export { engineDocument } from './engine-document'
 export { encodeKey, childKey, hashKey, KeyEncodingError, type KeyPathSegment } from './key-encoding'
 export { AgentClient, AgentApiError, AGENT_TOKEN_HEADER, type AgentDescription, type RemoteStream } from './client'
