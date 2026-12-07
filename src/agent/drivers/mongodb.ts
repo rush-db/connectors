@@ -15,6 +15,8 @@ export function mongodbDriver(source: AgentSourceConfig, options: { load?: () =>
     : type === 'date' ? new Date(String(value))
     : type === 'long' ? mongodb.Long.fromString(String(value))
     : type === 'decimal128' ? mongodb.Decimal128.fromString(String(value))
+    : type === 'timestamp' ? mongodb.Timestamp.fromString(String(value), 10)
+    : type === 'document' ? mongodb.BSON.EJSON.parse(String(value), { relaxed: false })
     : value
   const projection = (stream: AgentStreamConfig) => {
     const columns = selectedColumns(stream)
@@ -29,6 +31,18 @@ export function mongodbDriver(source: AgentSourceConfig, options: { load?: () =>
       db = client.db(source.database)
       const info = await db.admin().command({ buildInfo: 1 }).catch(() => ({}))
       return `mongodb ${info.version ?? ''}`.trim()
+    },
+    encodePosition(value: unknown) {
+      const ctor = value && typeof value === 'object' ? (value as object).constructor?.name : undefined
+      if (ctor === 'Timestamp') {
+        // Unsigned: (t << 32) + i, so t past 2^31 keeps its order.
+        return { value: String(value), type: 'timestamp' as const }
+      }
+      if (ctor === 'Object') {
+        // A compound _id: canonical Extended JSON keeps its field order and the types inside.
+        return { value: mongodb.BSON.EJSON.stringify(value, { relaxed: false }), type: 'document' as const }
+      }
+      return undefined
     },
     async page(stream: AgentStreamConfig, position: Position, limit: number): Promise<Row[]> {
       const id = stream.id === 'id' ? '_id' : stream.id

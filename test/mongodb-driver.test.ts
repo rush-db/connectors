@@ -1,4 +1,4 @@
-import { Decimal128, Long, ObjectId, UUID } from 'mongodb'
+import { Binary, BSON, Decimal128, Long, ObjectId, Timestamp, UUID } from 'mongodb'
 import { describe, expect, it } from 'vitest'
 
 import { AgentClient, parseAgentConfig, RushDBAgent } from '../src/agent'
@@ -8,7 +8,7 @@ import { createMockFetch, noSleep } from '../src/testing'
 import type { Row } from '../src/agent'
 
 /** Comparable form of a BSON value, or undefined: MongoDB compares values of one type only. */
-function sortKey(value: unknown): [string, string | number | bigint] | undefined {
+function sortKey(value: any): [string, string | number | bigint] | undefined {
   if (value instanceof ObjectId) {
     return ['objectId', value.toHexString()]
   }
@@ -17,6 +17,13 @@ function sortKey(value: unknown): [string, string | number | bigint] | undefined
   }
   if (value instanceof Date) {
     return ['date', value.getTime()]
+  }
+  if (value instanceof Timestamp) {
+    return ['timestamp', BigInt(value.toString())]
+  }
+  if (value?.constructor === Object) {
+    // Enough for these tests: equal documents (field order and types included) give equal strings.
+    return ['document', BSON.EJSON.stringify(value, { relaxed: false })]
   }
   // Numbers of every BSON type compare as one bracket.
   if (value instanceof Long) {
@@ -47,7 +54,7 @@ function matches(doc: Row, filter: Record<string, any>): boolean {
     if (key === '$or') {
       return condition.some((part: Record<string, any>) => matches(doc, part))
     }
-    const operators = condition?.constructor === Object ? condition : { $eq: condition }
+    const operators = condition?.constructor === Object && Object.keys(condition).every((name) => name.startsWith('$')) ? condition : { $eq: condition }
     return Object.entries(operators).every(([operator, operand]) => {
       const order = compare(doc[key], operand)
       return order !== undefined && (operator === '$gt' ? order > 0 : operator === '$gte' ? order >= 0 : order === 0)
@@ -80,7 +87,7 @@ function fakeMongodb(documents: Row[]) {
       })
     })
   }
-  return { MongoClient, ObjectId, UUID, Long, Decimal128 }
+  return { MongoClient, ObjectId, UUID, Long, Decimal128, Timestamp, BSON }
 }
 
 const CONFIG = `
@@ -217,4 +224,37 @@ describe('mongodb driver paging', () => {
       expect(new Set(ids(reread)).size).toBe(25)
     })
   })
+
+  it('pages by a Timestamp cursor, also past t = 2^31', async () => {
+    const documents = Array.from({ length: 25 }, (_, index) => ({
+      _id: ObjectId.createFromHexString(hex(index + 1)),
+      ts: new Timestamp({ t: 2 ** 31 - 2 + Math.floor(index / 4), i: 1 })
+    }))
+    const { report, batches } = await syncAll(documents, CONFIG.replace('batchSize: 10', 'batchSize: 10\n        cursor: ts'))
+    expect(report.streams['crm.clients']).toMatchObject({ sent: 25, written: 25 })
+    expect(batches.map((batch) => batch.records.length)).toEqual([10, 10, 5])
+    expect(new Set(batches.flatMap((batch) => batch.records.map((record: any) => record.externalId))).size).toBe(25)
+    expect(batches[0].state).toMatchObject({ cursor: new Timestamp({ t: 2 ** 31, i: 1 }).toString(), cursorType: 'timestamp' })
+  })
+
+  it('pages by a compound document _id', async () => {
+    const documents = Array.from({ length: 25 }, (_, index) => ({ _id: { id: index + 1, region: 'eu', owner: ObjectId.createFromHexString(hex(1)) } }))
+    const { report, batches } = await syncAll(documents)
+    expect(report.streams['crm.clients']).toMatchObject({ sent: 25, written: 25 })
+    expect(batches.map((batch) => batch.records.length)).toEqual([10, 10, 5])
+    expect(batches[0].state.idType).toBe('document')
+    // Canonical Extended JSON of one of the ids, field order and nested types kept.
+    expect(batches[0].state.id).toMatch(/^\{"id":\{"\$numberInt":"\d+"\},"region":"eu","owner":\{"\$oid":"0+1"\}\}$/)
+    expect(documents.map((doc) => BSON.EJSON.stringify(doc._id, { relaxed: false }))).toContain(batches[0].state.id)
+  })
+
+  it('fails the stream, before sending anything, on an id it still cannot page by (binary that is not a UUID)', async () => {
+    const documents = Array.from({ length: 25 }, (_, index) => ({ _id: new Binary(Buffer.from([index]), 0) }))
+    const { report, batches } = await syncAll(documents)
+    expect(batches).toEqual([])
+    expect(report.streams['crm.clients'].error).toBe(
+      'crm.clients: the id _id holds a Binary value, which rushdb-sync cannot page by. Use an id or cursor of type ObjectId, UUID, string, number, Long, Decimal128, date, Timestamp or a document.'
+    )
+  })
+
 })

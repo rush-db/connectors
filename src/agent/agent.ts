@@ -52,6 +52,16 @@ const cursorValue = (value: unknown) =>
   : typeof value === 'bigint' || (value !== null && typeof value === 'object') ? String(value)
   : value
 
+function unsupportedPositionValue(stream: string, role: 'id' | 'cursor', field: string, value: unknown, type: unknown) {
+  if (value !== null && value !== undefined && !type) {
+    const kind = typeof value === 'object' ? ((value as object).constructor?.name ?? 'object') : typeof value
+    throw new Error(
+      `${stream}: the ${role} ${field} holds a ${kind === 'Object' ? 'document' : kind} value, which rushdb-sync cannot page by. ` +
+        'Use an id or cursor of type ObjectId, UUID, string, number, Long, Decimal128, date, Timestamp or a document.'
+    )
+  }
+}
+
 /** The record mapping of a configured stream, as a connector stream spec (same mapper as SaaS connectors). */
 export function streamSpecOf(source: AgentSourceConfig, stream: AgentStreamConfig) {
   const id = source.type === 'mongodb' && stream.id === 'id' ? '_id' : stream.id
@@ -266,13 +276,25 @@ export class RushDBAgent {
       }
       const last = rows[rows.length - 1]
       const lastId = last[source.type === 'mongodb' && stream.id === 'id' ? '_id' : stream.id]
-      const idType = positionType(lastId)
-      const cursorType = stream.cursor ? positionType(last[stream.cursor]) : undefined
+      // A value JSON keeps the type of, or one the driver encodes itself (MongoDB Timestamp, document ids).
+      const typed = (value: unknown, stored: unknown) => {
+        const type = positionType(value)
+        return type || value === null || value === undefined ? { value: stored, type } : (driver.encodePosition?.(value) ?? { value: stored, type })
+      }
+      const idPart = typed(lastId, normalizeValue(lastId))
+      const cursorPart = stream.cursor ? typed(last[stream.cursor], cursorValue(last[stream.cursor])) : undefined
+      if (source.type === 'mongodb') {
+        // A value a position cannot type would match nothing: refuse it before anything is sent.
+        unsupportedPositionValue(id, 'id', stream.id === 'id' ? '_id' : stream.id, lastId, idPart.type)
+        if (stream.cursor) {
+          unsupportedPositionValue(id, 'cursor', stream.cursor, last[stream.cursor], cursorPart?.type)
+        }
+      }
       const next: Position = {
-        id: normalizeValue(lastId),
-        ...(idType ? { idType } : {}),
-        ...(stream.cursor ? { cursor: cursorValue(last[stream.cursor]) } : {}),
-        ...(cursorType ? { cursorType } : {})
+        id: idPart.value,
+        ...(idPart.type ? { idType: idPart.type } : {}),
+        ...(cursorPart ? { cursor: cursorPart.value } : {}),
+        ...(cursorPart?.type ? { cursorType: cursorPart.type } : {})
       }
       const { records, errors } = this.prepare(source, stream, rows, remote.policy, hashKey)
       const done = rows.length < stream.batchSize

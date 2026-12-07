@@ -12,7 +12,7 @@ export type Row = Record<string, unknown>
  */
 export type Position = { cursor?: unknown; id?: unknown; cursorType?: PositionType; idType?: PositionType }
 
-export type PositionType = 'string' | 'number' | 'boolean' | 'date' | 'objectId' | 'uuid' | 'long' | 'decimal128'
+export type PositionType = 'string' | 'number' | 'boolean' | 'date' | 'objectId' | 'uuid' | 'long' | 'decimal128' | 'timestamp' | 'document'
 
 /** The type a position records for a value (before it is made JSON). */
 export function positionType(value: unknown): PositionType | undefined {
@@ -49,6 +49,8 @@ export interface SourceDriver {
   connect(): Promise<string>
   /** The next rows after `after`, ordered by (cursor, id) or by id. */
   page(stream: AgentStreamConfig, after: Position, limit: number): Promise<Row[]>
+  /** A value the common position types cannot keep, as this driver stores it (MongoDB: Timestamp, document ids). */
+  encodePosition?(value: unknown): { value: unknown; type: PositionType } | undefined
   /** A few rows for the field review (read locally, never sent). */
   sample(stream: AgentStreamConfig, limit: number): Promise<Row[]>
   close(): Promise<void>
