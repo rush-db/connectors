@@ -52,6 +52,16 @@ const cursorValue = (value: unknown) =>
   : typeof value === 'bigint' || (value !== null && typeof value === 'object') ? String(value)
   : value
 
+function unsupportedPositionValue(stream: string, role: 'id' | 'cursor', field: string, value: unknown, type: unknown) {
+  if (value !== null && value !== undefined && !type) {
+    const kind = typeof value === 'object' ? ((value as object).constructor?.name ?? 'object') : typeof value
+    throw new Error(
+      `${stream}: the ${role} ${field} holds a ${kind === 'Object' ? 'document' : kind} value, which rushdb-sync cannot page by. ` +
+        'Use an id or cursor of type ObjectId, UUID, string, number, Long, Decimal128 or date.'
+    )
+  }
+}
+
 /** The record mapping of a configured stream, as a connector stream spec (same mapper as SaaS connectors). */
 export function streamSpecOf(source: AgentSourceConfig, stream: AgentStreamConfig) {
   const id = source.type === 'mongodb' && stream.id === 'id' ? '_id' : stream.id
@@ -268,6 +278,13 @@ export class RushDBAgent {
       const lastId = last[source.type === 'mongodb' && stream.id === 'id' ? '_id' : stream.id]
       const idType = positionType(lastId)
       const cursorType = stream.cursor ? positionType(last[stream.cursor]) : undefined
+      if (source.type === 'mongodb') {
+        // A value a position cannot type would be re-read from the start every cycle: refuse it before anything is sent.
+        unsupportedPositionValue(id, 'id', stream.id === 'id' ? '_id' : stream.id, lastId, idType)
+        if (stream.cursor) {
+          unsupportedPositionValue(id, 'cursor', stream.cursor, last[stream.cursor], cursorType)
+        }
+      }
       const next: Position = {
         id: normalizeValue(lastId),
         ...(idType ? { idType } : {}),

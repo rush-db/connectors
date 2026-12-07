@@ -1,4 +1,4 @@
-import { Decimal128, Long, ObjectId, UUID } from 'mongodb'
+import { Decimal128, Long, ObjectId, Timestamp, UUID } from 'mongodb'
 import { describe, expect, it } from 'vitest'
 
 import { AgentClient, parseAgentConfig, RushDBAgent } from '../src/agent'
@@ -215,6 +215,27 @@ describe('mongodb driver paging', () => {
       const ids = (run: { batches: any[] }) => run.batches.flatMap((batch) => batch.records.map((record: any) => record.externalId))
       expect(ids(reread)).toEqual(ids(fresh))
       expect(new Set(ids(reread)).size).toBe(25)
+    })
+  })
+
+  describe('a value a position cannot type', () => {
+    it('fails the stream on a Timestamp cursor before sending anything, with an error naming it', async () => {
+      const documents = Array.from({ length: 25 }, (_, index) => ({
+        _id: ObjectId.createFromHexString(hex(index + 1)),
+        ts: new Timestamp({ t: 1_700_000_000 + index, i: 1 })
+      }))
+      const { report, batches } = await syncAll(documents, CONFIG.replace('batchSize: 10', 'batchSize: 10\n        cursor: ts'))
+      expect(batches).toEqual([])
+      expect(report.streams['crm.clients'].error).toBe(
+        'crm.clients: the cursor ts holds a Timestamp value, which rushdb-sync cannot page by. Use an id or cursor of type ObjectId, UUID, string, number, Long, Decimal128 or date.'
+      )
+    })
+
+    it('fails the stream on a compound _id', async () => {
+      const documents = Array.from({ length: 25 }, (_, index) => ({ _id: { firm: 'f1', seq: index } }))
+      const { report, batches } = await syncAll(documents)
+      expect(batches).toEqual([])
+      expect(report.streams['crm.clients'].error).toMatch(/^crm\.clients: the id _id holds a document value/)
     })
   })
 })
