@@ -3,14 +3,14 @@ import { readFileSync } from 'node:fs'
 import { BSON } from 'mongodb'
 import { describe, expect, it } from 'vitest'
 
-import { childKey, encodeKey, engineDocument } from '../src/agent'
+import { childKey, encodeKey, engineDocument, KeyEncodingError } from '../src/agent'
 
 import type { AgentSourceConfig, AgentStreamConfig } from '../src/agent'
 
 const vectors = JSON.parse(readFileSync('test/vectors/key-encoding.json', 'utf8')) as {
   version: number
-  roots: Array<{ name: string; _id: unknown; externalId: string }>
-  children: Array<{ name: string; rootKey: string; path: Array<string | number>; externalId: string }>
+  roots: Array<{ name: string; _id: unknown; externalId?: string; refused?: string }>
+  children: Array<{ name: string; rootLabel: string; rootKey: string; path: Array<string | number>; externalId: string }>
 }
 
 /** A root id as each reader meets it: canonical Extended JSON and a driver read (BSON, with and without bigint). Relaxed Extended JSON is lossy above 2^53, so it is not one. */
@@ -33,20 +33,32 @@ describe('key encoding golden vectors', () => {
   for (const vector of vectors.roots) {
     it(`root: ${vector.name}`, () => {
       for (const [form, value] of Object.entries(decodings(vector._id))) {
-        expect([form, encodeKey(value)]).toEqual([form, vector.externalId])
+        if (vector.refused) {
+          const error: unknown = (() => {
+            try {
+              encodeKey(value)
+            } catch (caught) {
+              return caught
+            }
+          })()
+          expect([form, error instanceof KeyEncodingError && error.type]).toEqual([form, vector.refused])
+        } else {
+          expect([form, encodeKey(value)]).toEqual([form, vector.externalId])
+        }
       }
     })
   }
 
   for (const vector of vectors.children) {
     it(`child: ${vector.name}`, () => {
-      expect(childKey(vector.rootKey, vector.path)).toBe(vector.externalId)
+      expect(childKey(vector.rootLabel, vector.rootKey, vector.path)).toBe(vector.externalId)
     })
   }
 
-  it('gives a dotted key and the nesting it spells different ids', () => {
-    const ids = new Set(vectors.children.map((vector) => vector.externalId))
-    expect(ids.size).toBe(vectors.children.length)
+  it('never gives two vectors the same id (a dotted key and its nesting, two labels, two compound ids)', () => {
+    expect(new Set(vectors.children.map((vector) => vector.externalId)).size).toBe(vectors.children.length)
+    const roots = vectors.roots.filter((vector) => vector.externalId !== undefined && !vector.name.startsWith('UUID as') && !vector.name.startsWith('ObjectId is'))
+    expect(new Set(roots.map((vector) => vector.externalId)).size).toBe(roots.length)
   })
 
   it('is what engine documents carry', () => {

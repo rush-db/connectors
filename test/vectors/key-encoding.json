@@ -1,5 +1,5 @@
 {
-  "description": "Key encoding contract of @rushdb/connectors: how a source id becomes external_id in RushDB (roots), and how nested child records derive theirs (children). Root ids are MongoDB Extended JSON v2 (canonical). A child external_id is the root external_id and the path to the child, each part percent-encoded as UTF-8 (only A-Z, a-z, 0-9, - and _ are kept as is), array positions written as #<index>, joined with /.",
+  "description": "Key encoding contract of @rushdb/connectors: how a source id becomes external_id in RushDB (roots), and how nested child records derive theirs (children). Root ids are MongoDB Extended JSON v2 (canonical); a root with \"refused\" is outside the contract and is refused, the value naming the type the error reports. ObjectId: 24-char lowercase hex. String: itself. int32/int64: decimal (a double holding an integer reads the same). UUID: hyphenated lowercase. Document: its fields in order as compact JSON, values typed as {\"$oid\"}, {\"$uuid\"}, {\"$numberLong\"} (every integer width), strings and documents as they are. A child external_id is the root label, the root external_id and the path to the child, each part percent-encoded as UTF-8 (only A-Z, a-z, 0-9, - and _ are kept as is), array positions written as #<index>, joined with /.",
   "version": 1,
   "roots": [
     {
@@ -72,6 +72,13 @@
       "externalId": "-9223372036854775808"
     },
     {
+      "name": "double holding an integer reads as the integer",
+      "_id": {
+        "$numberDouble": "2.0"
+      },
+      "externalId": "2"
+    },
+    {
       "name": "UUID",
       "_id": {
         "$uuid": "3b241101-e2bb-4255-8caf-4136c566a962"
@@ -87,118 +94,253 @@
         }
       },
       "externalId": "3b241101-e2bb-4255-8caf-4136c566a962"
+    },
+    {
+      "name": "compound id: fields in order, integers typed",
+      "_id": {
+        "id": {
+          "$numberInt": "1"
+        },
+        "region": "eu"
+      },
+      "externalId": "{\"id\":{\"$numberLong\":\"1\"},\"region\":\"eu\"}"
+    },
+    {
+      "name": "compound id differing in one field",
+      "_id": {
+        "id": {
+          "$numberInt": "1"
+        },
+        "region": "us"
+      },
+      "externalId": "{\"id\":{\"$numberLong\":\"1\"},\"region\":\"us\"}"
+    },
+    {
+      "name": "compound id: same fields in another order",
+      "_id": {
+        "region": "eu",
+        "id": {
+          "$numberInt": "1"
+        }
+      },
+      "externalId": "{\"region\":\"eu\",\"id\":{\"$numberLong\":\"1\"}}"
+    },
+    {
+      "name": "compound id: integer and string of the same digits differ",
+      "_id": {
+        "id": "1",
+        "region": "eu"
+      },
+      "externalId": "{\"id\":\"1\",\"region\":\"eu\"}"
+    },
+    {
+      "name": "compound id: ObjectId, UUID, int64 above 2^53, nested document",
+      "_id": {
+        "firm": {
+          "$oid": "65f0a1b2c3d4e5f601234567"
+        },
+        "key": {
+          "$uuid": "3b241101-e2bb-4255-8caf-4136c566a962"
+        },
+        "seq": {
+          "$numberLong": "9007199254740993"
+        },
+        "at": {
+          "branch": "b-1"
+        }
+      },
+      "externalId": "{\"firm\":{\"$oid\":\"65f0a1b2c3d4e5f601234567\"},\"key\":{\"$uuid\":\"3b241101-e2bb-4255-8caf-4136c566a962\"},\"seq\":{\"$numberLong\":\"9007199254740993\"},\"at\":{\"branch\":\"b-1\"}}"
+    },
+    {
+      "name": "refused: double with a fraction",
+      "_id": {
+        "$numberDouble": "1.5"
+      },
+      "refused": "double"
+    },
+    {
+      "name": "refused: date",
+      "_id": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "refused": "date"
+    },
+    {
+      "name": "refused: boolean",
+      "_id": true,
+      "refused": "boolean"
+    },
+    {
+      "name": "refused: Decimal128",
+      "_id": {
+        "$numberDecimal": "1.10"
+      },
+      "refused": "Decimal128"
+    },
+    {
+      "name": "refused: binary that is not a UUID",
+      "_id": {
+        "$binary": {
+          "base64": "AQI=",
+          "subType": "00"
+        }
+      },
+      "refused": "Binary"
+    },
+    {
+      "name": "refused: compound id holding a boolean",
+      "_id": {
+        "id": {
+          "$numberInt": "1"
+        },
+        "active": true
+      },
+      "refused": "boolean"
     }
   ],
   "children": [
     {
       "name": "nested object",
+      "rootLabel": "CLIENT",
       "rootKey": "65f0a1b2c3d4e5f601234567",
       "path": [
         "contact"
       ],
-      "externalId": "65f0a1b2c3d4e5f601234567/contact"
+      "externalId": "CLIENT/65f0a1b2c3d4e5f601234567/contact"
     },
     {
       "name": "two levels",
+      "rootLabel": "CLIENT",
       "rootKey": "65f0a1b2c3d4e5f601234567",
       "path": [
         "kyc",
         "documents"
       ],
-      "externalId": "65f0a1b2c3d4e5f601234567/kyc/documents"
+      "externalId": "CLIENT/65f0a1b2c3d4e5f601234567/kyc/documents"
     },
     {
       "name": "key holding a dot",
+      "rootLabel": "CLIENT",
       "rootKey": "65f0a1b2c3d4e5f601234567",
       "path": [
         "a.b"
       ],
-      "externalId": "65f0a1b2c3d4e5f601234567/a%2Eb"
+      "externalId": "CLIENT/65f0a1b2c3d4e5f601234567/a%2Eb"
     },
     {
       "name": "nesting that the dotted key must not collide with",
+      "rootLabel": "CLIENT",
       "rootKey": "65f0a1b2c3d4e5f601234567",
       "path": [
         "a",
         "b"
       ],
-      "externalId": "65f0a1b2c3d4e5f601234567/a/b"
+      "externalId": "CLIENT/65f0a1b2c3d4e5f601234567/a/b"
     },
     {
       "name": "array element (by position)",
+      "rootLabel": "CLIENT",
       "rootKey": "65f0a1b2c3d4e5f601234567",
       "path": [
         "addresses",
         0
       ],
-      "externalId": "65f0a1b2c3d4e5f601234567/addresses/#0"
+      "externalId": "CLIENT/65f0a1b2c3d4e5f601234567/addresses/#0"
     },
     {
       "name": "object inside an array element",
+      "rootLabel": "CLIENT",
       "rootKey": "65f0a1b2c3d4e5f601234567",
       "path": [
         "addresses",
         1,
         "geo"
       ],
-      "externalId": "65f0a1b2c3d4e5f601234567/addresses/#1/geo"
+      "externalId": "CLIENT/65f0a1b2c3d4e5f601234567/addresses/#1/geo"
     },
     {
       "name": "key that looks like an array position",
+      "rootLabel": "CLIENT",
       "rootKey": "65f0a1b2c3d4e5f601234567",
       "path": [
         "addresses",
         "#0"
       ],
-      "externalId": "65f0a1b2c3d4e5f601234567/addresses/%230"
+      "externalId": "CLIENT/65f0a1b2c3d4e5f601234567/addresses/%230"
     },
     {
       "name": "key holding brackets",
+      "rootLabel": "CLIENT",
       "rootKey": "65f0a1b2c3d4e5f601234567",
       "path": [
         "addresses[0]"
       ],
-      "externalId": "65f0a1b2c3d4e5f601234567/addresses%5B0%5D"
+      "externalId": "CLIENT/65f0a1b2c3d4e5f601234567/addresses%5B0%5D"
     },
     {
       "name": "key holding a slash",
+      "rootLabel": "CLIENT",
       "rootKey": "65f0a1b2c3d4e5f601234567",
       "path": [
         "x/y"
       ],
-      "externalId": "65f0a1b2c3d4e5f601234567/x%2Fy"
+      "externalId": "CLIENT/65f0a1b2c3d4e5f601234567/x%2Fy"
     },
     {
       "name": "key holding a percent sign",
+      "rootLabel": "CLIENT",
       "rootKey": "65f0a1b2c3d4e5f601234567",
       "path": [
         "50%"
       ],
-      "externalId": "65f0a1b2c3d4e5f601234567/50%25"
+      "externalId": "CLIENT/65f0a1b2c3d4e5f601234567/50%25"
     },
     {
       "name": "non-ASCII key",
+      "rootLabel": "CLIENT",
       "rootKey": "65f0a1b2c3d4e5f601234567",
       "path": [
         "адрес"
       ],
-      "externalId": "65f0a1b2c3d4e5f601234567/%D0%B0%D0%B4%D1%80%D0%B5%D1%81"
+      "externalId": "CLIENT/65f0a1b2c3d4e5f601234567/%D0%B0%D0%B4%D1%80%D0%B5%D1%81"
     },
     {
       "name": "root id holding a slash",
+      "rootLabel": "CLIENT",
       "rootKey": "org/42",
       "path": [
         "contact"
       ],
-      "externalId": "org%2F42/contact"
+      "externalId": "CLIENT/org%2F42/contact"
     },
     {
       "name": "numeric root id",
-      "rootKey": "42",
+      "rootLabel": "CLIENT",
+      "rootKey": "7",
       "path": [
         "contact"
       ],
-      "externalId": "42/contact"
+      "externalId": "CLIENT/7/contact"
+    },
+    {
+      "name": "another label with the same root id and path",
+      "rootLabel": "ADVISOR",
+      "rootKey": "7",
+      "path": [
+        "contact"
+      ],
+      "externalId": "ADVISOR/7/contact"
+    },
+    {
+      "name": "compound root id",
+      "rootLabel": "CLIENT",
+      "rootKey": "{\"id\":{\"$numberLong\":\"1\"},\"region\":\"eu\"}",
+      "path": [
+        "contact"
+      ],
+      "externalId": "CLIENT/%7B%22id%22%3A%7B%22%24numberLong%22%3A%221%22%7D%2C%22region%22%3A%22eu%22%7D/contact"
     }
   ]
 }

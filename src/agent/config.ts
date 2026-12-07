@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs'
 import { parse as parseYaml } from 'yaml'
 import { z } from 'zod'
 
+import { autoExcludes } from '../pii'
+
 /*
  * The agent's local configuration. It lives on the customer's host and is
  * the outer wall of what can leave their network: only the sources and
@@ -90,8 +92,13 @@ const engineTargetSchema = z.object({
   hashKey: z.string().min(16).optional(),
   /** Minutes between cycles of `run`. */
   intervalMinutes: z.number().int().min(1).max(10_080).default(60),
-  allowInsecure: z.boolean().default(false)
+  /** Allow http:// to a loopback address (localhost, 127.0.0.1, ::1) or to a host in `allowInsecureHosts`. */
+  allowInsecure: z.boolean().default(false),
+  /** Hosts besides loopback that http:// may reach with `allowInsecure` (compose service names). */
+  allowInsecureHosts: z.array(z.string().min(1)).default([])
 })
+
+const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]'])
 
 export const agentConfigSchema = z.object({
   rushdb: z.preprocess(
@@ -125,6 +132,12 @@ export function parseAgentConfig(text: string, env: NodeJS.ProcessEnv = process.
   if (!config.rushdb.allowInsecure && !config.rushdb.url.startsWith('https://')) {
     throw new Error('rushdb.url must be https:// (set rushdb.allowInsecure for a RushDB on your own private network)')
   }
+  if (config.rushdb.target === 'engine' && !config.rushdb.url.startsWith('https://')) {
+    const host = new URL(config.rushdb.url).hostname
+    if (!LOOPBACK.has(host) && !config.rushdb.allowInsecureHosts.includes(host)) {
+      throw new Error(`rushdb.url: http:// reaches only loopback or a host listed in rushdb.allowInsecureHosts; ${host} needs https://`)
+    }
+  }
   const names = new Set<string>()
   for (const source of config.sources) {
     for (const stream of source.streams) {
@@ -153,7 +166,41 @@ export function parseAgentConfig(text: string, env: NodeJS.ProcessEnv = process.
       }
     }
   }
+  if (config.rushdb.target === 'engine') {
+    checkEngineDoctrine(config.sources, Boolean(config.rushdb.hashKey))
+  }
   return config
+}
+
+/** The column holding a stream's id (`_id` for MongoDB streams that keep the default). */
+export const idColumnOf = (source: { type: string }, stream: { id: string }) => (source.type === 'mongodb' && stream.id === 'id' ? '_id' : stream.id)
+
+/** Engine target: the id leaves as external_id, so it must follow the doctrine like every other field. */
+function checkEngineDoctrine(sources: AgentSourceConfig[], hasHashKey: boolean) {
+  const streams = new Map(sources.flatMap((source) => source.streams.map((stream) => [streamId(source, stream), { source, stream }])))
+  for (const { source, stream } of streams.values()) {
+    const id = streamId(source, stream)
+    const rules = stream.fields ?? {}
+    const idColumn = idColumnOf(source, stream)
+    if (!hasHashKey && Object.values(rules).includes('hash')) {
+      throw new Error(`${id}: fields has hash rules, but rushdb.hashKey is not set`)
+    }
+    if (rules[idColumn] === 'drop') {
+      throw new Error(`${id}: the id ${idColumn} is sent as external_id and cannot be dropped; hash it, or keep it`)
+    }
+    if (!rules[idColumn] && autoExcludes(idColumn)) {
+      throw new Error(`${id}: the id ${idColumn} looks like personal data and is sent as external_id; set fields: { ${idColumn}: hash } (or keep)`)
+    }
+    for (const relation of stream.relations ?? []) {
+      const target = streams.get(relation.target)!
+      const targetHashed = (target.stream.fields ?? {})[idColumnOf(target.source, target.stream)] === 'hash'
+      if (targetHashed !== (rules[relation.field] === 'hash')) {
+        throw new Error(
+          `${id}: relation field ${relation.field} must be hashed exactly when the id of ${relation.target} is, or the link matches nothing`
+        )
+      }
+    }
+  }
 }
 
 export function loadAgentConfig(path: string, env: NodeJS.ProcessEnv = process.env): AgentConfig {

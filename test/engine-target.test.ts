@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
+import { Decimal128, ObjectId } from 'mongodb'
+
 import { EngineApiError, EngineClient, engineDocument, ingestChunks, parseAgentConfig, RushDBAgent } from '../src/agent'
 import { hashPiiValue } from '../src/pii'
 import { createMockFetch, noSleep } from '../src/testing'
@@ -130,13 +132,13 @@ describe('engine documents', () => {
       risk_profile: 'high',
       tags: ['vip', 'legacy'],
       CONTACT: {
-        external_id: 'c1/contact',
+        external_id: 'CLIENT/c1/contact',
         email: hashPiiValue('avery@example.test', 'demo-hash-key-0123456789'),
         city: 'Springfield'
       },
       HOLDINGS: [
-        { external_id: 'c1/holdings/#0', symbol: 'AAA', qty: 3 },
-        { external_id: 'c1/holdings/#1', symbol: 'BBB', qty: 1 }
+        { external_id: 'CLIENT/c1/holdings/#0', symbol: 'AAA', qty: 3 },
+        { external_id: 'CLIENT/c1/holdings/#1', symbol: 'BBB', qty: 1 }
       ]
     })
     // kyc is dropped whole; the phone has no rule and looks personal.
@@ -145,7 +147,7 @@ describe('engine documents', () => {
 
   it('drops hash fields without a hash key, and drops PII-looking fields nobody listed', () => {
     const document = engineDocument(config.sources[0], clientStream, clients[0]) as any
-    expect(document.CONTACT).toEqual({ external_id: 'c1/contact', city: 'Springfield' })
+    expect(document.CONTACT).toEqual({ external_id: 'CLIENT/c1/contact', city: 'Springfield' })
     const account = engineDocument(config.sources[0], accountStream, accounts[0]) as any
     expect(account).toEqual({ external_id: 'a1', client_id: 'c1', type: 'brokerage', balance: 1200.5 })
   })
@@ -265,5 +267,96 @@ describe('ingest chunks', () => {
     expect([...ingestChunks(small)].map((chunk) => chunk.length)).toEqual([500, 500, 201])
     const large = [{ x: 'a'.repeat(300) }, { x: 'b'.repeat(300) }, { x: 'c'.repeat(900) }, { x: 'd' }]
     expect([...ingestChunks(large, 500, 700)].map((chunk) => chunk.length)).toEqual([2, 1, 1])
+  })
+})
+
+describe('engine target ids', () => {
+  const config = parseAgentConfig(CONFIG, env)
+  const source = config.sources[0]
+  const [clientStream, accountStream] = source.streams
+
+  it('scopes child ids by the root label, so two streams with the same ids never share a child', () => {
+    const advisorStream = { ...clientStream, name: 'advisors', label: 'ADVISOR', fields: undefined }
+    const row = { _id: 7, contact: { city: 'Springfield' } }
+    const client = engineDocument(source, { ...clientStream, fields: undefined }, row) as any
+    const advisor = engineDocument(source, advisorStream, row) as any
+    expect(client.CONTACT.external_id).toBe('CLIENT/7/contact')
+    expect(advisor.CONTACT.external_id).toBe('ADVISOR/7/contact')
+  })
+
+  it('encodes a compound _id whole, so documents differing in any field stay apart', () => {
+    const key = (region: string) => (engineDocument(source, clientStream, { _id: { id: 1, region }, name: 'x' }) as any).external_id
+    expect(key('eu')).toBe('{"id":{"$numberLong":"1"},"region":"eu"}')
+    expect(key('us')).not.toBe(key('eu'))
+  })
+
+  it('refuses ids outside the key encoding, naming the field and the type', () => {
+    const refused = (id: unknown) => () => engineDocument(source, clientStream, { _id: id, name: 'x' })
+    expect(refused(1.5)).toThrow('wealth.clients: the id _id holds a double value is outside the key encoding')
+    expect(refused(new Date(0))).toThrow(/the id _id holds a date value/)
+    expect(refused(true)).toThrow(/the id _id holds a boolean value/)
+    expect(refused(Decimal128.fromString('1.10'))).toThrow(/the id _id holds a Decimal128 value/)
+    expect(() => engineDocument(source, accountStream, { _id: 'a1', clientId: new Date(0) })).toThrow(/the relation field clientId holds a date value/)
+  })
+
+  it('stops the run on a refused id, before sending that page', async () => {
+    const requests: any[] = []
+    const fetch = createMockFetch([{ method: 'POST', path: '/protocol/v1/execute', respond: ({ body }) => (requests.push(body), { body: { protocolVersion: 1, response: { kind: 'ingested', count: 1, relationships: 0 } } }) }])
+    const engine = new EngineClient('http://127.0.0.1:3000', 'local-token', 'crm-data', { fetch, sleep: noSleep })
+    const agent = new RushDBAgent({ engine, config, driverFor: () => memoryDriver({ clients: [{ _id: true, name: 'x' }], accounts: [] }), log: () => undefined })
+    await agent.connect()
+    await expect(agent.cycle()).rejects.toThrow(/the id _id holds a boolean value/)
+    expect(requests).toEqual([])
+  })
+
+  it('links every reference of an array field', () => {
+    const document = engineDocument(source, accountStream, { _id: 'a9', clientId: ['c1', new ObjectId('65f0a1b2c3d4e5f601234567'), null] }) as any
+    expect(document.client_id).toEqual(['c1', '65f0a1b2c3d4e5f601234567'])
+  })
+})
+
+describe('engine target doctrine of the id', () => {
+  const emailKeyed = (rule: string, extra = '') =>
+    CONFIG.replace('        collection: clients\n', `        collection: clients\n        id: email\n${extra}`).replace('          name: keep', `          name: keep\n          email: ${rule}`)
+
+  it('sends a hashed id as the keyed hash of the encoded id, never in the clear', () => {
+    const config = parseAgentConfig(emailKeyed('hash').replace('        relations:', '        fields: { clientId: hash }\n        relations:'), env)
+    const [stream, accountStream] = config.sources[0].streams
+    const document = engineDocument(config.sources[0], stream, { email: 'avery@example.test', name: 'Avery', contact: { city: 'x' } }, 'demo-hash-key-0123456789') as any
+    const hashed = hashPiiValue('avery@example.test', 'demo-hash-key-0123456789')
+    expect(document.external_id).toBe(hashed)
+    expect(document.CONTACT.external_id).toBe(`CLIENT/${hashed}/contact`)
+    expect(JSON.stringify(document)).not.toContain('avery@')
+    // A reference to it is hashed the same way, so the link still joins.
+    const account = engineDocument(config.sources[0], accountStream, { _id: 'a1', clientId: 'avery@example.test' }, 'demo-hash-key-0123456789') as any
+    expect(account.client_id).toBe(hashed)
+  })
+
+  it('refuses drop on the id, a personal-looking id without a rule, and hash rules without a hashKey', () => {
+    expect(() => parseAgentConfig(emailKeyed('drop'), env)).toThrow('wealth.clients: the id email is sent as external_id and cannot be dropped; hash it, or keep it')
+    expect(() => parseAgentConfig(CONFIG.replace('        collection: clients\n', '        collection: clients\n        id: email\n'), env)).toThrow(
+      /the id email looks like personal data and is sent as external_id/
+    )
+    expect(() => parseAgentConfig(emailKeyed('keep'), env)).not.toThrow()
+    expect(() => parseAgentConfig(CONFIG.replace('  hashKey: demo-hash-key-0123456789\n', ''), env)).toThrow(/hash rules, but rushdb.hashKey is not set/)
+  })
+
+  it('needs a relation field hashed exactly when its target id is', () => {
+    expect(() => parseAgentConfig(emailKeyed('hash'), env)).toThrow(/relation field clientId must be hashed exactly when the id of wealth.clients is/)
+    const both = emailKeyed('hash').replace('        relations:', '        fields: { clientId: hash }\n        relations:')
+    expect(() => parseAgentConfig(both, env)).not.toThrow()
+  })
+})
+
+describe('engine target over http', () => {
+  const at = (url: string, hosts = '') => CONFIG.replace('http://127.0.0.1:3000', url).replace('  allowInsecure: true', `  allowInsecure: true${hosts}`)
+
+  it('reaches loopback and listed hosts only', () => {
+    for (const url of ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://[::1]:3000']) {
+      expect(() => parseAgentConfig(at(url), env)).not.toThrow()
+    }
+    expect(() => parseAgentConfig(at('http://rushdb:3000'), env)).toThrow('rushdb.url: http:// reaches only loopback or a host listed in rushdb.allowInsecureHosts; rushdb needs https://')
+    expect(() => parseAgentConfig(at('http://rushdb:3000', '\n  allowInsecureHosts: [rushdb]'), env)).not.toThrow()
+    expect(() => parseAgentConfig(at('https://rushdb.example.com').replace('  allowInsecure: true\n', ''), env)).not.toThrow()
   })
 })
